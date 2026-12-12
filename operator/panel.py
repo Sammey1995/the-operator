@@ -746,6 +746,14 @@ class Panel:
 
     # -- TokenCrunch (tool, not an AI seat) --------------------------------
     def tokencrunch_compress(self, text, mode="toon", timeout_s=None):
+        """Front door for the TokenCrunch compress verb.
+
+        The config gate runs first so a disabled tool reports
+        "unavailable" instead of spawning the Node driver for nothing.
+        The engine owns the verdict (record["status"]) — this method
+        only routes and logs, and returns the engine's result dict
+        unchanged so the MCP tool and the CLI verb present one shape.
+        """
         if self._disabled("tokencrunch"):
             return {"engine": "tokencrunch", "status": "unavailable", "record": None, "output": None, "error": "disabled in config", "elapsed_s": 0.0}
         res = self._engine("tokencrunch").compress(text, mode=mode, timeout_s=timeout_s)
@@ -754,6 +762,15 @@ class Panel:
         return res
 
     def tokencrunch_verify(self, mode, input_text, output_text, timeout_s=None):
+        """Front door for the TokenCrunch verify verb.
+
+        Decompression lives inside the engine's verify (Samuel's
+        plan decision: there is no separate decompress verb), so this
+        is the only route that can pronounce on a claimed output.
+        "valid" is tri-state: None means verification never ran
+        (disabled/unavailable) and must not be read as False, which
+        means it ran and the claim failed.
+        """
         if self._disabled("tokencrunch"):
             return {"engine": "tokencrunch", "status": "unavailable", "valid": None, "error": "disabled in config", "elapsed_s": 0.0}
         res = self._engine("tokencrunch").verify(mode, input_text, output_text, timeout_s=timeout_s)

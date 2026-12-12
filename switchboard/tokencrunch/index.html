@@ -214,6 +214,10 @@ $('run').addEventListener('click', async () => {
   }
 });
 
+// render() displays the engine's record verbatim — status, counts,
+// hashes, and proofs all come from the record, never recomputed
+// here — so what is on screen is exactly what the engine attested,
+// and a page bug cannot quietly upgrade a failed check into a pass.
 function render(record, output) {
   $('result').hidden = false;
   $('status').textContent = record.status;

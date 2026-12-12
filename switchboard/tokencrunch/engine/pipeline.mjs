@@ -142,6 +142,11 @@ function result(jobId, status, kw) {
   return { job_id: jobId, status, ...kw };
 }
 
+// A surrogate counts as lone when a high surrogate is not followed
+// by a low one, or a low one shows up without a preceding high.
+// Valid pairs are consumed together (the i++ skip) so a pair is
+// never misread as two lones. Why the check exists at all — strict
+// UTF-8 parity with the reference — is explained at the call site.
 function hasLoneSurrogate(s) {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);

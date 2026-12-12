@@ -39,6 +39,11 @@ function shaOf(text) {
   return sha256Hex(utf8.encode(text));
 }
 
+// The honesty ladder for a TOON claim: 'strict' means the decoded
+// output IS the input value; 'json-normalized' means it matches
+// only after the reference's JSON normalization pass. The two are
+// reported as separate tiers so a normalized match is never dressed
+// up as an exact one; null means no match at any tier.
 function toonTier(decoded, data) {
   if (strictEqual(decoded, data)) return 'strict';
   const dataNormalized = parseJsonLossless(pyJsonDumps(data)).value;
