@@ -1,0 +1,803 @@
+[
+  {
+    "timestamp": "2024-12-15T00:00:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=50ms",
+    "request_id": "req-000000",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:01:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=51ms",
+    "request_id": "req-000001",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:02:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=52ms",
+    "request_id": "req-000002",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:03:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=53ms",
+    "request_id": "req-000003",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:04:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=54ms",
+    "request_id": "req-000004",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:05:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=55ms",
+    "request_id": "req-000005",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:06:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=56ms",
+    "request_id": "req-000006",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:07:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=57ms",
+    "request_id": "req-000007",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:08:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=58ms",
+    "request_id": "req-000008",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:09:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=59ms",
+    "request_id": "req-000009",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:10:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=60ms",
+    "request_id": "req-000010",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:11:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=61ms",
+    "request_id": "req-000011",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:12:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=62ms",
+    "request_id": "req-000012",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:13:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=63ms",
+    "request_id": "req-000013",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:14:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=64ms",
+    "request_id": "req-000014",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:15:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=65ms",
+    "request_id": "req-000015",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:16:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=66ms",
+    "request_id": "req-000016",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:17:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=67ms",
+    "request_id": "req-000017",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:18:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=68ms",
+    "request_id": "req-000018",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:19:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=69ms",
+    "request_id": "req-000019",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:20:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=70ms",
+    "request_id": "req-000020",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:21:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=71ms",
+    "request_id": "req-000021",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:22:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=72ms",
+    "request_id": "req-000022",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:23:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=73ms",
+    "request_id": "req-000023",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:24:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=74ms",
+    "request_id": "req-000024",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:25:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=75ms",
+    "request_id": "req-000025",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:26:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=76ms",
+    "request_id": "req-000026",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:27:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=77ms",
+    "request_id": "req-000027",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:28:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=78ms",
+    "request_id": "req-000028",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:29:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=79ms",
+    "request_id": "req-000029",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:30:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=80ms",
+    "request_id": "req-000030",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:31:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=81ms",
+    "request_id": "req-000031",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:32:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=82ms",
+    "request_id": "req-000032",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:33:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=83ms",
+    "request_id": "req-000033",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:34:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=84ms",
+    "request_id": "req-000034",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:35:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=85ms",
+    "request_id": "req-000035",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:36:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=86ms",
+    "request_id": "req-000036",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:37:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=87ms",
+    "request_id": "req-000037",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:38:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=88ms",
+    "request_id": "req-000038",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:39:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=89ms",
+    "request_id": "req-000039",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:40:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=90ms",
+    "request_id": "req-000040",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:41:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=91ms",
+    "request_id": "req-000041",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:42:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=92ms",
+    "request_id": "req-000042",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:43:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=93ms",
+    "request_id": "req-000043",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:44:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=94ms",
+    "request_id": "req-000044",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:45:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=95ms",
+    "request_id": "req-000045",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:46:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=96ms",
+    "request_id": "req-000046",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:47:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=97ms",
+    "request_id": "req-000047",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:48:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=98ms",
+    "request_id": "req-000048",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:49:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=99ms",
+    "request_id": "req-000049",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:50:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=100ms",
+    "request_id": "req-000050",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:51:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=101ms",
+    "request_id": "req-000051",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:52:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=102ms",
+    "request_id": "req-000052",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:53:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=103ms",
+    "request_id": "req-000053",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:54:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=104ms",
+    "request_id": "req-000054",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:55:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=105ms",
+    "request_id": "req-000055",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:56:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=106ms",
+    "request_id": "req-000056",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:57:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=107ms",
+    "request_id": "req-000057",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:58:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=108ms",
+    "request_id": "req-000058",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T00:59:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=109ms",
+    "request_id": "req-000059",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:00:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=110ms",
+    "request_id": "req-000060",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:01:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=111ms",
+    "request_id": "req-000061",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:02:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=112ms",
+    "request_id": "req-000062",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:03:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=113ms",
+    "request_id": "req-000063",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:04:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=114ms",
+    "request_id": "req-000064",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:05:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=115ms",
+    "request_id": "req-000065",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:06:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=116ms",
+    "request_id": "req-000066",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T03:47:23Z",
+    "level": "FATAL",
+    "service": "payment-gateway",
+    "message": "Connection pool exhausted",
+    "error_code": "PG-5523",
+    "resolution": "Increase max_connections to 500 in config/database.yml",
+    "affected_transactions": 1847
+  },
+  {
+    "timestamp": "2024-12-15T01:08:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=118ms",
+    "request_id": "req-000068",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:09:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=119ms",
+    "request_id": "req-000069",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:10:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=120ms",
+    "request_id": "req-000070",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:11:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=121ms",
+    "request_id": "req-000071",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:12:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=122ms",
+    "request_id": "req-000072",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:13:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=123ms",
+    "request_id": "req-000073",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:14:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=124ms",
+    "request_id": "req-000074",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:15:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=125ms",
+    "request_id": "req-000075",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:16:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=126ms",
+    "request_id": "req-000076",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:17:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=127ms",
+    "request_id": "req-000077",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:18:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=128ms",
+    "request_id": "req-000078",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:19:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=129ms",
+    "request_id": "req-000079",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:20:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=130ms",
+    "request_id": "req-000080",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:21:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=131ms",
+    "request_id": "req-000081",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:22:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=132ms",
+    "request_id": "req-000082",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:23:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=133ms",
+    "request_id": "req-000083",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:24:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=134ms",
+    "request_id": "req-000084",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:25:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=135ms",
+    "request_id": "req-000085",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:26:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=136ms",
+    "request_id": "req-000086",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:27:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=137ms",
+    "request_id": "req-000087",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:28:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=138ms",
+    "request_id": "req-000088",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:29:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=139ms",
+    "request_id": "req-000089",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:30:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=140ms",
+    "request_id": "req-000090",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:31:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=141ms",
+    "request_id": "req-000091",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:32:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=142ms",
+    "request_id": "req-000092",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:33:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=143ms",
+    "request_id": "req-000093",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:34:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=144ms",
+    "request_id": "req-000094",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:35:00Z",
+    "level": "INFO",
+    "service": "api-gateway",
+    "message": "Request processed successfully - latency=145ms",
+    "request_id": "req-000095",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:36:00Z",
+    "level": "INFO",
+    "service": "user-service",
+    "message": "Request processed successfully - latency=146ms",
+    "request_id": "req-000096",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:37:00Z",
+    "level": "INFO",
+    "service": "inventory",
+    "message": "Request processed successfully - latency=147ms",
+    "request_id": "req-000097",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:38:00Z",
+    "level": "INFO",
+    "service": "auth",
+    "message": "Request processed successfully - latency=148ms",
+    "request_id": "req-000098",
+    "status_code": 200
+  },
+  {
+    "timestamp": "2024-12-15T01:39:00Z",
+    "level": "INFO",
+    "service": "payment-gateway",
+    "message": "Request processed successfully - latency=149ms",
+    "request_id": "req-000099",
+    "status_code": 200
+  }
+]

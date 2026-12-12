@@ -1,10 +1,10 @@
-# muse-ai-panel installer for Windows (PowerShell).
+# The Operator installer for Windows (PowerShell).
 #   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Target DIR] [-Force]
-# Copies this repo to the target (default %USERPROFILE%\muse-ai-panel) and
-# writes a machine-local driver\config.json with Windows paths IF none
+# Copies this repo to the target (default %USERPROFILE%\the-operator) and
+# writes a machine-local operator\config.json with Windows paths IF none
 # exists. Never touches the engine installs themselves.
 param(
-  [string]$Target = "$env:USERPROFILE\muse-ai-panel",
+  [string]$Target = "$env:USERPROFILE\the-operator",
   [switch]$Force
 )
 $ErrorActionPreference = "Stop"
@@ -23,11 +23,11 @@ if ($Target -ne $Src) {
   New-Item -ItemType Directory -Force -Path $Target | Out-Null
   Copy-Item -Recurse -Force "$Src\*" $Target
 }
-$cfgPath = Join-Path $Target "driver\config.json"
+$cfgPath = Join-Path $Target "operator\config.json"
 if (-not (Test-Path $cfgPath)) {
   $home = $env:USERPROFILE
   $cfg = @{
-    gemini = @{ enabled = $true; script = "$home\custom-connectors\custom.gemini\bin\gemini.py"; model = $null; browser = @{ profile_dir = "$home\.config\muse-ai-panel\gemini-profile"; headless = $false; env = @{}; login_timeout_s = 120 } }
+    gemini = @{ enabled = $true; script = "$home\custom-connectors\custom.gemini\bin\gemini.py"; model = $null; browser = @{ profile_dir = "$home\.config\the-operator\gemini-profile"; headless = $false; env = @{}; login_timeout_s = 120 } }
     chatgpt = @{ enabled = $true; command = @("$home\chatgpt-automation-mcp\.venv\Scripts\chatgpt-mcp.exe"); cwd = "$home\chatgpt-automation-mcp"; cdp_url = "http://127.0.0.1:9222"; env = @{} }
     perplexity = @{ enabled = $true; command = @("node", "$home\perplexity-web-mcp\node_modules\perplexity-web-mcp\dist\index.js", "--timeout=120"); cwd = "$home\perplexity-web-mcp"; env = @{}; login_timeout_s = 25 }
   }
@@ -36,9 +36,9 @@ if (-not (Test-Path $cfgPath)) {
 } else {
   Write-Host "kept existing $cfgPath"
 }
-$credPath = Join-Path $Target "driver\credentials.conf"
+$credPath = Join-Path $Target "operator\credentials.conf"
 if (-not (Test-Path $credPath)) {
-  Copy-Item (Join-Path $Target "driver\credentials.example.conf") $credPath
+  Copy-Item (Join-Path $Target "operator\credentials.example.conf") $credPath
   Write-Host "wrote $credPath (empty placeholders) — fill in browser-login credentials yourself if you want them; keep the file private and never commit or share it"
 } else {
   Write-Host "kept existing $credPath"

@@ -1,0 +1,40 @@
+{
+  "app": "spike",
+  "version": 3,
+  "config": {
+    "engine": {
+      "mode": "lossless",
+      "ccr": false,
+      "limits": {
+        "warn_mb": 10,
+        "stop_mb": 100
+      }
+    },
+    "devices": [
+      {
+        "name": "S9+",
+        "android": 10,
+        "abis": [
+          "arm64-v8a"
+        ]
+      },
+      {
+        "name": "S24",
+        "android": 15,
+        "abis": [
+          "arm64-v8a"
+        ]
+      }
+    ],
+    "flags": {
+      "a": true,
+      "b": null,
+      "c": 3.5
+    }
+  },
+  "notes": [
+    "alpha",
+    "beta",
+    "gamma"
+  ]
+}

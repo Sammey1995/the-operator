@@ -1,0 +1,8 @@
+{
+  "lines": [
+    "a\u0001b",
+    "bell\u0007",
+    "form\ffeed",
+    "back\bspace"
+  ]
+}

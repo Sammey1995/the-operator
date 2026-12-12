@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenCrunch — lossless JSON/TOON compressor</title>
+<style>
+  /* Workbench styling: plain, dense, offline. System fonts only —
+     this page must work with no network and no build step. */
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 1rem auto; max-width: 960px; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; margin-bottom: 0.2rem; }
+  .sub { opacity: 0.75; margin-top: 0; }
+  #selftest { border: 1px solid #8886; border-radius: 6px; padding: 0.5rem 0.8rem; margin: 0.8rem 0; font-size: 0.9rem; }
+  #selftest.ok { border-color: #2a7d2a88; }
+  #selftest.bad { border-color: #c22; }
+  textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 0.85rem; }
+  .row { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; margin: 0.6rem 0; }
+  button { padding: 0.45rem 1rem; font-size: 0.95rem; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #status { font-weight: 700; }
+  #status.OK { color: #2a7d2a; }
+  #status.NO-GAIN { color: #b58900; }
+  #status.ERROR, #status.FAILED-VERIFY-TOON, #status.FAILED-VERIFY-HEADROOM { color: #c22; }
+  table.meta { border-collapse: collapse; font-size: 0.88rem; }
+  table.meta td { padding: 0.15rem 0.8rem 0.15rem 0; vertical-align: top; }
+  table.meta td:first-child { opacity: 0.7; }
+  code.hash { font-size: 0.78rem; word-break: break-all; }
+  #stages { font-size: 0.85rem; padding-left: 1.2rem; }
+  .limits { font-size: 0.85rem; opacity: 0.75; margin-top: 1.2rem; }
+</style>
+</head>
+<body>
+<h1>TokenCrunch</h1>
+<p class="sub">Lossless JSON restructuring (Headroom tables / TOON) with measured
+cl100k token counts and a verify-before-it-counts chain — the browser build of the
+same engine as the Android app. Everything runs locally in a Web Worker; nothing
+leaves this page.</p>
+
+<div id="selftest">Running engine self-test…</div>
+
+<label for="input"><strong>Input</strong> <span id="incount"></span></label>
+<textarea id="input" rows="10" placeholder="Paste JSON (or any text) here, or load a file below."></textarea>
+<div class="row">
+  <input type="file" id="file">
+  <label>Mode:
+    <select id="mode">
+      <option value="toon" selected>TOON</option>
+      <option value="headroom" id="mode-headroom" disabled>Headroom (loading crusher…)</option>
+      <option value="pipeline" id="mode-pipeline" disabled>Pipeline (loading crusher…)</option>
+    </select>
+  </label>
+  <button id="run">Compress</button>
+</div>
+
+<div id="result" hidden>
+  <div class="row"><span id="status"></span><span id="reason"></span></div>
+  <table class="meta">
+    <tr><td>Tokens</td><td id="tokens"></td></tr>
+    <tr><td>Bytes</td><td id="bytes"></td></tr>
+    <tr><td>SHA-256 in</td><td><code class="hash" id="hashin"></code></td></tr>
+    <tr><td>SHA-256 out</td><td><code class="hash" id="hashout"></code></td></tr>
+    <tr><td>Verified</td><td id="verified"></td></tr>
+  </table>
+  <ul id="stages"></ul>
+  <label for="output"><strong>Output</strong></label>
+  <textarea id="output" rows="10" readonly></textarea>
+  <div class="row">
+    <button id="download">Download output</button>
+    <button id="copy">Copy output</button>
+  </div>
+</div>
+
+<p class="limits">v1 limits: one item at a time; 1 MB input cap. NO-GAIN means
+the measured token count did not drop, so no output is produced — that is the
+honesty rule, not an error.</p>
+
+<script type="module">
+// Workbench controller. All engine work happens in worker.mjs; this
+// script only moves text around and renders the report the engine
+// returns — the page never re-implements a check the engine owns.
+
+const worker = new Worker('./worker.mjs', { type: 'module' });
+let seq = 0;
+const pending = new Map();
+let crusherLive = false;
+let resolveReady;
+const readyPromise = new Promise((r) => { resolveReady = r; });
+worker.onmessage = (event) => {
+  const { id, ...rest } = event.data;
+  if (rest.kind === 'ready') {
+    // The worker announces the crusher state once, at startup. The
+    // Headroom/Pipeline options enable only on a live crusher; a
+    // failed load leaves them disabled with the reason in the label.
+    crusherLive = rest.crusher === true;
+    for (const mode of ['headroom', 'pipeline']) {
+      const opt = $(`mode-${mode}`);
+      opt.disabled = !crusherLive;
+      opt.textContent = crusherLive
+        ? mode[0].toUpperCase() + mode.slice(1)
+        : `${mode[0].toUpperCase() + mode.slice(1)} (crusher failed to load)`;
+    }
+    resolveReady();
+    return;
+  }
+  const resolve = pending.get(id);
+  if (resolve) { pending.delete(id); resolve(rest); }
+};
+function call(msg) {
+  return new Promise((resolve) => {
+    const id = ++seq;
+    pending.set(id, resolve);
+    worker.postMessage({ id, ...msg });
+  });
+}
+
+const $ = (id) => document.getElementById(id);
+
+// --- Built-in self-test at load -------------------------------------
+// Two pinned checks, run through the real worker pipeline:
+//  1. the counter's token ids for the gate string (the same string
+//     app_engine.selftest pins — a counter regression fails here
+//     before it can corrupt a verdict);
+//  2. a full toon-mode compression of a pinned fixture whose output
+//     bytes and SHA-256 were recorded from the verified engine.
+// A failure is shown, not hidden: a workbench that cannot prove its
+// engine at load must not present results as verified.
+const GATE_IDS = [9906, 11, 1917, 0, 1115, 374, 264, 87272, 5963, 18618, 1296, 25, 31144, 12, 21478, 18, 13];
+const FIXTURE_INPUT = '{"users":[{"id":1,"name":"user1","active":true},{"id":2,"name":"user2","active":false},{"id":3,"name":"user3","active":true},{"id":4,"name":"user4","active":false},{"id":5,"name":"user5","active":true},{"id":6,"name":"user6","active":false}]}';
+const FIXTURE_OUTPUT = 'users[6]{id,name,active}:\n  1,user1,true\n  2,user2,false\n  3,user3,true\n  4,user4,false\n  5,user5,true\n  6,user6,false';
+const FIXTURE_OUT_SHA = 'fbf23a0be372bc67d732009da5e808330d8969bd8fe439147a04526f9ea84439';
+// Pipeline-mode fixture: exercises the crusher stage (passthrough on
+// this small input), its recovery proof, and the TOON stage in one
+// run — pinned end to end from the verified engine.
+const PIPE_INPUT = '[{"a":1,"b":"x"},{"a":2,"b":"y"},{"a":3,"b":"z"}]';
+const PIPE_OUTPUT = '[3]{a,b}:\n  1,x\n  2,y\n  3,z';
+const PIPE_OUT_SHA = 'f846bcb98cd055c00422a3e792ac106f73322f74e970ae69da76474cb030365c';
+
+async function selfTest() {
+  const box = $('selftest');
+  const lines = [];
+  let ok = true;
+  try {
+    await readyPromise;
+    const st = await call({ kind: 'selftest' });
+    const idsOk = JSON.stringify(st.result.gate_ids) === JSON.stringify(GATE_IDS);
+    lines.push(`Counter gate ids: ${idsOk ? 'match tiktoken reference' : 'MISMATCH — engine not trusted'}`);
+    ok &&= idsOk;
+
+    const fx = await call({ kind: 'process', job: { mode: 'toon', text: FIXTURE_INPUT } });
+    const fxOk = fx.record.status === 'OK' && fx.output === FIXTURE_OUTPUT &&
+      fx.record.out_sha256 === FIXTURE_OUT_SHA;
+    lines.push(`TOON fixture: ${fxOk ? 'output bytes + SHA-256 match the verified engine' : 'MISMATCH — engine not trusted'}`);
+    ok &&= fxOk;
+
+    if (crusherLive) {
+      const px = await call({ kind: 'process', job: { mode: 'pipeline', text: PIPE_INPUT } });
+      const pxOk = px.record.status === 'OK' && px.output === PIPE_OUTPUT &&
+        px.record.out_sha256 === PIPE_OUT_SHA && px.record.headroom_verified === true;
+      lines.push(`Crusher + pipeline fixture: ${pxOk ? 'verified end to end (incl. recovery proof)' : 'MISMATCH — engine not trusted'}`);
+      ok &&= pxOk;
+    } else {
+      lines.push('Crusher component: not loaded (Headroom/Pipeline modes unavailable)');
+    }
+  } catch (err) {
+    lines.push(`Self-test errored: ${err.message}`);
+    ok = false;
+  }
+  box.className = ok ? 'ok' : 'bad';
+  box.textContent = (ok ? 'Engine self-test passed. ' : 'ENGINE SELF-TEST FAILED. ') + lines.join(' · ');
+  $('run').disabled = !ok;
+}
+
+// --- Input handling ---------------------------------------------------
+$('file').addEventListener('change', async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  try {
+    // Strict decode: a file that is not valid UTF-8 is rejected here
+    // with the same outcome the engine reports for such content,
+    // rather than being silently repaired by a lossy decode.
+    $('input').value = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    $('input').value = '';
+    alert('That file is not valid UTF-8 text (the engine would report not-utf8).');
+  }
+  updateInCount();
+});
+
+async function updateInCount() {
+  const text = $('input').value;
+  const bytes = new TextEncoder().encode(text).length;
+  if (!text) { $('incount').textContent = ''; return; }
+  const { tokens } = await call({ kind: 'count', text });
+  $('incount').textContent = `— ${bytes} bytes, ~${tokens} tokens (measured)`;
+}
+$('input').addEventListener('input', updateInCount);
+
+// --- Compression run ---------------------------------------------------
+$('run').addEventListener('click', async () => {
+  const text = $('input').value;
+  if (!text) return;
+  $('run').disabled = true;
+  try {
+    const { record, output, error } = await call({
+      kind: 'process',
+      job: { mode: $('mode').value, text },
+    });
+    if (error) throw new Error(error);
+    render(record, output);
+  } finally {
+    $('run').disabled = false;
+  }
+});
+
+function render(record, output) {
+  $('result').hidden = false;
+  $('status').textContent = record.status;
+  $('status').className = record.status;
+  $('reason').textContent = record.reason || '';
+  $('tokens').textContent = record.out_tokens !== undefined
+    ? `${record.in_tokens} → ${record.out_tokens}` : `${record.in_tokens} (no output)`;
+  $('bytes').textContent = record.out_bytes !== undefined
+    ? `${record.in_bytes} → ${record.out_bytes}` : `${record.in_bytes} (no output)`;
+  $('hashin').textContent = record.in_sha256 || '';
+  $('hashout').textContent = record.out_sha256 || '—';
+  const proofs = [];
+  if (record.toon_verified) proofs.push(`TOON round-trip (${record.toon_verify_how})`);
+  if (record.headroom_verified) proofs.push('Headroom recovery');
+  $('verified').textContent = proofs.length ? proofs.join(' · ') : '—';
+  $('stages').innerHTML = '';
+  for (const stage of record.stages || []) {
+    const li = document.createElement('li');
+    li.textContent = stage;
+    $('stages').appendChild(li);
+  }
+  $('output').value = output ?? '';
+  $('download').disabled = output === null;
+  $('copy').disabled = output === null;
+}
+
+$('download').addEventListener('click', () => {
+  const blob = new Blob([$('output').value], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'tokencrunch-output.txt';
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+$('copy').addEventListener('click', () => navigator.clipboard.writeText($('output').value));
+
+selfTest();
+</script>
+</body>
+</html>

@@ -625,3 +625,103 @@ vendored script checks env first) and restores the environment
 afterwards — the hash-pinned vendored file is untouched. The value is
 handled like a password: never logged, never in a repr; only "set/not
 set" is reported. Ships empty on every device.
+
+---
+
+## Addendum (Dec 8, 2026) — Project renamed to combined-ai-panel
+
+At Sammey1995's direction (Dec 8, 2026), the project formerly named
+`muse-ai-panel` (repo `ai-panel-combined`) is renamed **combined-ai-panel**
+everywhere: the project name, the GitHub repo, the install folders, and the
+per-machine config area (`~/.config/muse-ai-panel` →
+`~/.config/combined-ai-panel`, moved intact on each install so the seats'
+persistent Chrome profiles — the `muse` ChatGPT profile and the Gemini
+profile — keep resolving under the panel's existing-profile-first rule).
+The Dec 1, 2026 decision record above keeps the original name as history;
+this addendum supersedes it. Personal information remains the exception, as
+before: credentials and account details stay local configuration on each
+install and never enter the repo.
+
+---
+
+## Addendum (Dec 8, 2026, later) — Renamed again: The Operator
+
+At Sammey1995's direction (Dec 8, 2026), the combined-ai-panel rename above
+was superseded the same night, before the fleet sweep or the repo rename
+ran. The project's final name is **The Operator**, with two named parts:
+
+- **operator** — the part that operates/drives (formerly `driver/`).
+- **switchboard** — the part that has the tools and AIs (formerly
+  `engines/`, plus the adapters that plug each AI into the operator, now
+  `operator/switchboard/`).
+
+The rename applies everywhere: the project and repo name (`the-operator`),
+the install folders (`~/the-operator`), the per-machine config area
+(`~/.config/the-operator`, moved intact on each install so the seats'
+persistent Chrome profiles keep resolving under the existing-profile-first
+rule), the package/folder names (`driver/` → `operator/`,
+`driver/engines/` → `operator/switchboard/`, `engines/` → `switchboard/`),
+and the MCP serverInfo/clientInfo names (`the-operator`). One mechanical
+adaptation: the `operator/` folder cannot be imported under its own name
+— `operator` is Python's stdlib module, already in sys.modules in every
+interpreter — so the package is registered under the import name
+`the_operator` by a small shim at the repo root (`the_operator.py`), and
+in-package imports read `the_operator.<module>`. The stdlib module is
+never touched. The mirror-image hazard — the `operator/` folder
+shadowing the stdlib module whenever the repo root sits on sys.path —
+is handled by the entry points pinning the stdlib module in sys.modules
+before the path is touched (see panel.py); the Mint VM's offline suite
+caught a subprocess launch that failed exactly that way before the pin.
+The tool names
+(`ask_gemini`, `ask_chatgpt`, `ask_perplexity`, `panel_status`) are the
+API surface and do not change. The name was chosen to outlast the current
+seat count: the switchboard holds Gemini, ChatGPT, and Perplexity today
+and is built to add more AIs, options, and tools without renaming again.
+The earlier addenda keep the former names as history; this addendum
+supersedes them. Personal information remains the exception, as before.
+
+---
+
+## Addendum (Dec 11, 2026) — Option A: the advisory seat judge (`panel_judge`)
+
+Samuel's decisions (Dec 11, 2026, in the WhatsApp review of the
+switchboard-judge research — `switchboard-ai-as-operator.md` §7, all four
+decision points decided the same evening):
+
+1. **Option A is built as a feature, not only a convention.** One new
+   operator-layer module, `operator/judge.py`: the panel-record format
+   (the §5 "Panel result object" shape, revived as data — the record is a
+   plain JSON-shaped dict whose `votes` list is keyed by voter identity),
+   a judge-prompt builder, a fail-closed verdict parser, and
+   `run_judge()`. Front doors: `Panel.panel_judge()`, the MCP tool
+   `panel_judge`, and the CLI verb `panel judge`. A seat's ruling is
+   recorded in the record *beside* — never inside — the `votes` list, in
+   a verdict object whose schema carries `binding` and `contestant` as
+   mandatory fields set by the program, never taken from the seat's
+   reply, and every rendered form of a seat verdict carries the
+   contestant label. There is no code path that prints one bare.
+2. **The judge seat is fixed: Gemini via the API route.** `run_judge()`
+   pins that route by calling the API engine directly, bypassing
+   `ask_gemini()`'s route modes — a judge whose channel changes shape
+   mid-experiment would ruin the track record's comparability, and the
+   verdict's `judge.route` field records the pin. Perplexity is excluded
+   from judge candidacy in code, not just in prose. ChatGPT can be asked
+   per call (in a fresh chat); Gemini-API is the standing judge.
+3. **End-of-run judging.** One judge ask on the finished record.
+   Per-round judging was considered and declined (its cost buys an
+   earlier drift warning the advisory track record does not need).
+4. **The judge rules blind to Muse's vote.** The prompt is built from
+   the record with the `votes` array withheld; the record joins the two
+   only after the verdict exists. Without this, a judge-vs-Muse
+   agreement rate would measure anchoring, not judgment.
+5. **Decision 4 is NOT reversed.** A one-shot judge helper runs no
+   rounds, carries no cross-talk, and terminates nothing; the consensus
+   loop still is not in this program, and `test_offline.py`'s
+   `panel_consult` assertion stands exactly as it was. The judge's vote,
+   like Muse's, is supplied from outside the mechanical layer and
+   recorded — never manufactured by it. Option B (a *binding* seat
+   verdict) is not adopted: it would amend §6's panel rule, and that
+   amendment is Samuel's to make after the advisory track record (about
+   ten panels) exists. Option C (a supervised AI driver) is kept as a
+   later experiment; building any of it requires an explicit Decision 4
+   reversal, recorded the same way, before the fact.

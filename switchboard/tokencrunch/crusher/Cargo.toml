@@ -1,0 +1,47 @@
+# TokenCrunch crusher component (Phase 2 home of the Phase 0(a) spike's
+# extraction route): the SmartCrusher module tree of headroom-core
+# v0.45.0, copied VERBATIM (see the build record in
+# ~/workspace/tokencrunch-browser-plan/build-log.md), with only module
+# wiring written for this crate. Provenance and license: the copied
+# sources are Apache-2.0 (headroomlabs-ai/headroom); see ../NOTICE.md.
+#
+# serde_json carries the same features the upstream workspace pins
+# (preserve_order / arbitrary_precision / raw_value): arbitrary_precision
+# is load-bearing for number fidelity — without it serde_json parses
+# numbers into f64 immediately, and the spike would be measuring a
+# different parser's float behavior, not the crusher's.
+[package]
+name = "tokencrunch-crusher"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Declared so upstream `#[cfg(feature = ...)]` gates resolve exactly as
+# they do upstream with these features OFF: `ml` keeps the fastembed /
+# ONNX embedding code compiled out (BM25-only relevance — the same code
+# a no-default-features upstream build runs); `redis` keeps the Redis
+# CCR backend out. Neither is ever enabled in this crate.
+ml = []
+redis = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+regex = "1"
+sha2 = "0.11"
+md-5 = "0.11"
+flate2 = "1"
+dashmap = "6"
+thiserror = "2"
+tracing = { version = "0.1", features = ["log"] }
+blake3 = "1"
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

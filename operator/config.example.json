@@ -1,0 +1,45 @@
+{
+ "_comment": "Copy to config.json (same folder) or ~/.config/the-operator/config.json and edit for this machine. Paths may use {HOME} / $VARS / ~. No secrets belong in this file, ever \u2014 the Gemini key is read by the vendored gemini.py itself from its env/key-file, never from here. Browser-login usernames/passwords and the GeminiUseAPI route switch live in the SEPARATE credentials.conf (see credentials.example.conf), never in here.",
+ "judge": {
+  "_comment": "OPTIONAL — Option A advisory seat judge (Samuel, Dec 11, 2026). Standing defaults for Panel.panel_judge when the caller does not name them: 'seat' is the judge seat (default gemini, asked via its pinned API route; perplexity is excluded from candidacy in code), 'binding' is the default binding flag (default false = advisory). This section may be omitted entirely — the defaults above apply. A standing BINDING policy is Option B and is not configured here by default.",
+  "binding": false,
+  "seat": "gemini"
+ },
+ "chatgpt": {
+  "cdp_url": "http://127.0.0.1:9222",
+  "command": [
+   "{HOME}/chatgpt-automation-mcp/.venv/bin/chatgpt-mcp"
+  ],
+  "cwd": "{HOME}/chatgpt-automation-mcp",
+  "enabled": true,
+  "env": {}
+ },
+ "gemini": {
+  "browser": {
+   "env": {
+    "DISPLAY": ":99"
+   },
+   "headless": false,
+   "login_timeout_s": 120,
+   "model": "auto",
+   "profile_dir": "{HOME}/.config/the-operator/gemini-profile",
+   "relogin_fallback": false
+  },
+  "enabled": true,
+  "model": null,
+  "script": "{HOME}/custom-connectors/custom.gemini/bin/gemini.py"
+ },
+ "perplexity": {
+  "command": [
+   "node",
+   "{HOME}/perplexity-web-mcp/node_modules/perplexity-web-mcp/dist/index.js",
+   "--timeout=120"
+  ],
+  "cwd": "{HOME}/perplexity-web-mcp",
+  "enabled": true,
+  "env": {
+   "DISPLAY": ":99"
+  },
+  "login_timeout_s": 25
+ }
+}

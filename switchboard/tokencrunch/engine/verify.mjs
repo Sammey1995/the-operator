@@ -1,0 +1,149 @@
+// verify.mjs — the tokencrunch_verify implementation: check a CLAIMED
+// output against its input by running the DECODE-side proofs, never by
+// re-running the compressor and comparing bytes. Re-encoding would
+// only prove the current engine agrees with itself; decoding the
+// claimed bytes through the independent paths (TOON decoder, recovery
+// parser) proves the bytes themselves carry the input's data — which
+// is what a verifier is for, and why the plan puts decompression
+// inside this verb.
+//
+// Checks, per mode (all applicable ones must pass):
+//  - hashes and measured token counts of both texts; an OK claim must
+//    show a real token gain (out < in), as the pipeline requires.
+//  - no fresh CCR offload marker in the output (references already in
+//    the input count as quoted content, as in the pipeline).
+//  - toon: TOON-decode the output; the data must match the input data
+//    strictly, or at the json-normalized tier (reported distinctly).
+//  - headroom: the independent recovery parser must rebuild the input
+//    data from the output (recovery equality, absent ≡ null).
+//  - pipeline: BOTH links — the crusher stage output (recomputed with
+//    the deterministic crusher component) must recover to the input
+//    data, and the final output must satisfy the headroom-final or
+//    TOON-final check against that stage, mirroring how the pipeline
+//    itself verifies each link. Without a live crusher, a pipeline
+//    claim cannot be fully verified and says so (valid=false with the
+//    reason), rather than passing on the TOON link alone.
+
+import {
+  parseJsonLossless, strictEqual, jsonNormalizedEqual, pyJsonDumps,
+} from './pyvalue.mjs';
+import { decode as toonDecode } from './toon.mjs';
+import { countTokens } from './counter.mjs';
+import { sha256Hex } from './sha256.mjs';
+import { recoverHeadroomOutput, recoveryEqual } from './recovery.mjs';
+import { hasCcrMarker } from './pipeline.mjs';
+
+const utf8 = new TextEncoder();
+
+function shaOf(text) {
+  return sha256Hex(utf8.encode(text));
+}
+
+function toonTier(decoded, data) {
+  if (strictEqual(decoded, data)) return 'strict';
+  const dataNormalized = parseJsonLossless(pyJsonDumps(data)).value;
+  if (jsonNormalizedEqual(decoded, dataNormalized)) return 'json-normalized';
+  return null;
+}
+
+/**
+ * Verify a claimed (input -> output) pair for `mode`.
+ * deps.crush: the crusher component (required for pipeline claims and
+ * only for them). Returns { valid, checks, in_tokens, out_tokens,
+ * in_sha256, out_sha256, detail }.
+ */
+export function verifyClaim(mode, inputText, outputText, deps = {}) {
+  const checks = {};
+  const inTokens = countTokens(inputText);
+  const outTokens = countTokens(outputText);
+  const base = {
+    in_tokens: inTokens,
+    out_tokens: outTokens,
+    in_sha256: shaOf(inputText),
+    out_sha256: shaOf(outputText),
+  };
+  const done = (valid, detail) => ({ valid, checks, ...base, detail });
+
+  checks.token_gain = outTokens < inTokens;
+  if (!checks.token_gain) {
+    return done(false, `no token gain (~${outTokens} >= ~${inTokens}); the engine would report NO-GAIN and produce no output`);
+  }
+
+  // Parse the input once. A successful parse yields the data (which
+  // may legitimately BE null — the JSON null document is encodable);
+  // a failed parse means the engine would have produced no output at
+  // all, so any claimed output is invalid on its face.
+  let data = null;
+  let parsed = true;
+  try {
+    data = parseJsonLossless(inputText).value;
+  } catch {
+    parsed = false;
+  }
+  if (!parsed) {
+    return done(false, 'input is not JSON; the engine produces no output for non-JSON input');
+  }
+
+  // CCR scan: the reference set is the input's own references (quoted
+  // content); the pipeline additionally allows the crusher stage's
+  // references for the TOON link, handled below by scanning against
+  // input + stage text combined.
+  let ccrReference = inputText;
+
+  try {
+    if (mode === 'toon') {
+      const tier = toonTier(toonDecode(outputText), data);
+      checks.toon_round_trip = tier ?? false;
+      if (!tier) return done(false, 'TOON decode of the claimed output does not reproduce the input data');
+    } else if (mode === 'headroom') {
+      const recovered = recoverHeadroomOutput(outputText);
+      checks.headroom_recovery = recoveryEqual(recovered, data);
+      if (!checks.headroom_recovery) {
+        return done(false, 'independent recovery of the claimed output differs from the input data');
+      }
+    } else if (mode === 'pipeline') {
+      if (typeof deps.crush !== 'function') {
+        return done(false, 'crusher component unavailable; a pipeline claim cannot be fully verified without it');
+      }
+      const stage = deps.crush(inputText).compressed;
+      const recoveredStage = recoverHeadroomOutput(stage);
+      checks.headroom_recovery = recoveryEqual(recoveredStage, data);
+      if (!checks.headroom_recovery) {
+        return done(false, 'crusher stage output does not recover to the input data');
+      }
+      ccrReference = inputText + stage;
+      if (outputText === stage) {
+        // Headroom-final claim: the output IS the stage output.
+        checks.final_form = 'headroom';
+      } else {
+        // TOON-final claim: decode must reproduce the stage data (the
+        // exact data the pipeline would have encoded).
+        let stageData = null;
+        let stageParses = true;
+        try {
+          stageData = parseJsonLossless(stage).value;
+        } catch {
+          stageParses = false;
+        }
+        if (!stageParses) {
+          return done(false, 'crusher stage output is not JSON, so no TOON stage could have run; a different final output cannot be a pipeline result');
+        }
+        const tier = toonTier(toonDecode(outputText), stageData);
+        checks.toon_round_trip = tier ?? false;
+        checks.final_form = 'toon';
+        if (!tier) return done(false, 'TOON decode of the claimed output does not reproduce the crusher-stage data');
+      }
+    } else {
+      return done(false, `unknown mode: ${mode}`);
+    }
+  } catch (exc) {
+    return done(false, `decode-side proof failed: ${exc.message}`);
+  }
+
+  checks.ccr_scan = !hasCcrMarker(outputText, ccrReference);
+  if (!checks.ccr_scan) {
+    return done(false, 'claimed output carries a CCR offload marker not present in its input');
+  }
+
+  return done(true, 'all decode-side proofs pass');
+}
