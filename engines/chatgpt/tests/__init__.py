@@ -1,1 +1,0 @@
-"""Tests for ChatGPT Automation MCP"""
