@@ -53,6 +53,28 @@ see `tests/`).
   from the real Python stack (headroom 0.45.0 / toonify 1.6.0 /
   tiktoken 0.14.0 via the app's engine).
 
+## Driving it from The Operator
+
+The panel surfaces the component as a tool (never as an AI seat — it
+stays out of ENGINES, liveness, and the status exit code):
+
+- **Adapter:** `operator/switchboard/tokencrunch_engine.py` spawns
+  `drive.mjs` (Node drive, per Samuel's Decision 1; CDP drive is a
+  possible later swap behind the same adapter). Its status is honest:
+  `ready` requires the driven engine's own self-test to pass,
+  including the counter's gate ids matching the tiktoken pin.
+- **MCP tools:** `tokencrunch_compress` (one JSON text in, the
+  verdict record plus the compressed output when it verifies) and
+  `tokencrunch_verify` (a claimed output checked against its input
+  through the decode-side proofs in `engine/verify.mjs` —
+  decompression lives inside verify, per Decision 6; there is no
+  separate decompress verb).
+- **CLI:** `panel.py compress --mode <toon|headroom|pipeline>`
+  writes the compressed text to stdout and the verdict record to
+  stderr.
+- **`panel_status`** carries a one-line `tokencrunch` entry
+  (ready / unavailable / error with the reason).
+
 ## v1 limits (Samuel's decisions, Dec 11, 2026)
 
 - One item per call; 1 MB input cap (256 KB fast path).
@@ -61,3 +83,26 @@ see `tests/`).
   reduced) produces no output; a failed proof produces a
   FAILED-VERIFY verdict and no output; nothing is ever silently
   passed through as if it were a result.
+
+## Status — shipped (Phase 4 complete, Dec 12, 2026)
+
+- **Fleet rollout done:** the component, the adapter, and the panel
+  surfaces are synced to all 8 installs (Desktop Mint VM, Laptop
+  Mint VM, SAMUELFALKPC GUI, Samuels_Laptop GUI, and the S24, S9+,
+  S10, and Tab S9 FE proot installs), hash-verified file-for-file
+  against the canonical tree, with the fixed-fixture smoke
+  (selftest + pipeline compress + verify through each install's own
+  `drive.mjs`) byte-identical on every install.
+- **Gates run everywhere, Windows included:** the test harness
+  passes engine paths through `pathToFileURL` before `import()`
+  (a raw `C:\…` path parses as a URL scheme and Node refuses it),
+  so `tests/run-tests.mjs` executes — WASM crusher included — on
+  the Windows installs as well as on Linux and in the proots.
+- **Workbench verified in a real browser** (Dec 12, 2026): served
+  locally on the Desktop Mint VM and opened in GUI Chrome, the
+  page's load-time self-test passed in ~3 s and a real compress
+  round-tripped with a strict verdict. (An earlier headless run
+  stalled; that was an artifact of the headless environment, not
+  the page.)
+- **Published:** the canonical tree, this component included, is on
+  GitHub (`Sammey1995/the-operator`) as of Dec 12, 2026.
