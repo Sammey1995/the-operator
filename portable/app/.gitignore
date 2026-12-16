@@ -1,0 +1,14 @@
+# Machine-local files — never committed, never published.
+# config.json holds per-machine paths; credentials.conf can hold REAL
+# passwords (Sammey1995 fills it in himself, mode 600). The repo ships only
+# the *.example.* templates for both.
+operator/config.json
+operator/credentials.conf
+operator/.perplexity_route.json
+operator/.gemini_route.json
+__pycache__/
+*.pyc
+# TokenCrunch crusher build output: the .wasm under crusher/pkg/ IS
+# shipped (fleet installs do not build Rust), but the cargo target/
+# tree is a local build directory and is never published.
+switchboard/tokencrunch/crusher/target/
