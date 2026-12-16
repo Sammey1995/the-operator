@@ -23,9 +23,29 @@ import os
 import time
 
 try:
-    from .profile_guard import assert_dedicated_profile
+    from .profile_guard import assert_dedicated_profile, assert_profile_free
 except ImportError:  # direct-module import (no package context)
-    from profile_guard import assert_dedicated_profile
+    from profile_guard import assert_dedicated_profile, assert_profile_free
+
+# FIX-010 (Dec 15, 2026): the sync-in-async guard and the one
+# sanctioned sync Playwright start live in playwright_guard.py — the
+# shared wrapper the panel research required, so guard coverage is a
+# tested invariant rather than one class's habit. The error class is
+# re-exported here because the engine and the offline suites import
+# it from this module (its historical home); it is the SAME class
+# object, so isinstance classification is unaffected.
+try:
+    from .playwright_guard import (
+        SyncInAsyncContextError,
+        SyncPlaywrightAlreadyActiveError,
+        start_sync_playwright,
+    )
+except ImportError:  # direct-module import (no package context)
+    from playwright_guard import (
+        SyncInAsyncContextError,
+        SyncPlaywrightAlreadyActiveError,
+        start_sync_playwright,
+    )
 
 APP_URL = "https://gemini.google.com/app"
 
@@ -1271,6 +1291,11 @@ class PlaywrightGeminiSession:
         # install's launch policy.
         self.extra_args = list(extra_args or [])
         self._pw = None
+        # The guard lease that owns _pw's start (FIX-010): stop goes
+        # through the lease so the guard's per-thread bookkeeping is
+        # released with the instance — a raw _pw.stop() would leave
+        # the thread marked active and manufacture the next B2.
+        self._pw_lease = None
         self._ctx = None
         self._page = None
         # The most recent round's pre-send response baseline, kept so
@@ -1395,8 +1420,27 @@ class PlaywrightGeminiSession:
     def open(self):
         if self._ctx is not None:
             return
-        from playwright.sync_api import sync_playwright  # ImportError -> caller reports unavailable
-
+        # FIX-010 (Dec 15, 2026): two pre-launch guards, in order.
+        #
+        # (1) Orphaned browser: the seat lock excludes live drivers,
+        # but a Chromium orphaned by a dead driver still holds this
+        # profile and the seat lock cannot see it. Refuse with the
+        # orphan's identity (ProfileInUseError -> seat_busy) rather
+        # than dying on Chromium's singleton error mid-launch.
+        assert_profile_free(self.profile_dir)
+        # (2) The start itself goes through the shared guard wrapper
+        # (playwright_guard.start_sync_playwright — the one start the
+        # codebase sanctions). It refuses BEFORE Playwright is
+        # touched: a running asyncio loop on this thread raises
+        # SyncInAsyncContextError (the session is Playwright's SYNC
+        # API and must run on a plain thread — its own process, the
+        # worker subprocess, or the resident daemon), and a thread
+        # already hosting an active instance raises
+        # SyncPlaywrightAlreadyActiveError. Both carry the full
+        # raise-time capture in their message, and both classify as
+        # seat_infra_error at the engine. ImportError from the
+        # wrapper (Playwright not installed) -> caller reports
+        # unavailable, as before.
         self._ensure_display()
         # setdefault, not assignment: the config's env (e.g. DISPLAY)
         # supplies values only where the real process environment has
@@ -1405,30 +1449,55 @@ class PlaywrightGeminiSession:
         for key, value in self.env.items():
             os.environ.setdefault(key, str(value))
         os.makedirs(self.profile_dir, exist_ok=True)
-        self._pw = sync_playwright().start()
-        args = ["--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"]
-        # Install launch policy (see __init__): e.g. the proot worker's
-        # explicit --password-store=basic pin lands here, after the
-        # panel's own flags, so a later duplicate of a Playwright
-        # default is the same value stated by us on purpose.
-        args.extend(self.extra_args)
-        if os.name == "nt":
-            # Windows hands the passkey ceremony to an OS (Windows Hello /
-            # security-key) dialog that page automation cannot see or
-            # dismiss — the sign-in page then waits forever (verified live
-            # on the Windows PC, Dec 1 2026). With WebAuthn off in this
-            # dedicated profile, Google offers the method selection
-            # (password / Authenticator) directly in the page.
-            args.append("--disable-features=WebAuthentication")
-        kwargs = {"headless": self.headless, "args": args}
-        if self.executable_path:
-            kwargs["executable_path"] = self.executable_path
-        self._ctx = self._pw.chromium.launch_persistent_context(self.profile_dir, **kwargs)
-        self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
-        # Diagnostic hook (inert unless MUSE_PANEL_SEND_CAPTURE is
-        # set in this process's environment — see _install_send_capture).
-        self._install_send_capture()
-        self._goto_app()
+        self._pw_lease = start_sync_playwright(
+            seat=f"gemini session ({os.path.basename(self.profile_dir)})",
+            routing="in-process PlaywrightGeminiSession.open",
+        )
+        self._pw = self._pw_lease.playwright
+        try:
+            args = ["--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"]
+            # Install launch policy (see __init__): e.g. the proot worker's
+            # explicit --password-store=basic pin lands here, after the
+            # panel's own flags, so a later duplicate of a Playwright
+            # default is the same value stated by us on purpose.
+            args.extend(self.extra_args)
+            if os.name == "nt":
+                # Windows hands the passkey ceremony to an OS (Windows Hello /
+                # security-key) dialog that page automation cannot see or
+                # dismiss — the sign-in page then waits forever (verified live
+                # on the Windows PC, Dec 1 2026). With WebAuthn off in this
+                # dedicated profile, Google offers the method selection
+                # (password / Authenticator) directly in the page.
+                args.append("--disable-features=WebAuthentication")
+            kwargs = {"headless": self.headless, "args": args}
+            if self.executable_path:
+                kwargs["executable_path"] = self.executable_path
+            self._ctx = self._pw.chromium.launch_persistent_context(self.profile_dir, **kwargs)
+            self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+            # Diagnostic hook (inert unless MUSE_PANEL_SEND_CAPTURE is
+            # set in this process's environment — see _install_send_capture).
+            self._install_send_capture()
+            self._goto_app()
+        except Exception:
+            # THE Dec 14 leak, closed (FIX-010): any failure after the
+            # start — launch_persistent_context dying on a held
+            # profile is the proven case — must stop the started
+            # instance before the error propagates. The pre-fix code
+            # let it live on this thread with _ctx still None, so the
+            # NEXT open() (the next seat, same process, same thread)
+            # started a second sync Playwright and died in 0.0 s on
+            # Playwright's own loop check — the sync-in-async text
+            # that was recorded as gemini-neon's seat failure. Stop
+            # via the lease (which also clears the guard's thread
+            # record), clear the fields, re-raise the original error.
+            try:
+                self._pw_lease.stop()
+            finally:
+                self._pw_lease = None
+                self._pw = None
+                self._ctx = None
+                self._page = None
+            raise
 
     def _goto_app(self):
         try:
@@ -1552,12 +1621,21 @@ class PlaywrightGeminiSession:
         except Exception:
             pass
         try:
-            if self._pw is not None:
+            # Stop through the guard lease when there is one (FIX-010):
+            # it releases the guard's per-thread active record with the
+            # instance. A raw _pw.stop() here would leave the thread
+            # marked active and refuse the next legitimate start as a
+            # phantom double-start. The raw fallback covers a _pw set
+            # by a path older than the lease (none in-tree today).
+            if self._pw_lease is not None:
+                self._pw_lease.stop()
+            elif self._pw is not None:
                 self._pw.stop()
         except Exception:
             pass
         self._ctx = None
         self._pw = None
+        self._pw_lease = None
         self._page = None
         # Verify the exit actually completed (see the block above):
         # context.close() returning means Chromium ACCEPTED the close,
@@ -3463,6 +3541,99 @@ class PlaywrightGeminiSession:
                 except Exception:
                     time.sleep(_GENERATION_PROBE_PAUSE_S)
         return False
+
+    # -- FIX-011 probes (Dec 15, 2026) --------------------------------------
+    # The Hydrogen incident: a 38-char image-generation status label
+    # was scraped from inside the response container and recorded as
+    # the seat's answer. The engine's read-side guard needs three
+    # probes from the live page, all best-effort — an unanswerable
+    # probe reports None (unknown), never a guessed False/True,
+    # because the guard treats "cannot verify" differently from
+    # "verified clean" (a retry is only allowed when text mode CAN
+    # be verified).
+
+    def answer_diagnostics(self):
+        """Completion evidence for the last extracted answer:
+        {generation_active, finished_affordances}. generation uses
+        the same Stop-button signal _await_response trusts;
+        finished affordances are the response action-bar controls
+        (Copy / Good / Bad response) Gemini renders only under a
+        COMPLETED response — a still-streaming or status-only turn
+        has none. Both None when the page cannot be probed."""
+        diag = {"generation_active": None, "finished_affordances": None}
+        try:
+            diag["generation_active"] = bool(self._generating(timeout_ms=1500))
+        except Exception:
+            pass
+        try:
+            affordances = self._page.locator(
+                "model-response button[aria-label*='Copy'], "
+                "model-response button[aria-label*='Good response'], "
+                "model-response button[aria-label*='Bad response']"
+            ).count()
+            diag["finished_affordances"] = affordances > 0
+        except Exception:
+            pass
+        return diag
+
+    def _ensure_text_mode(self):
+        """Verify the composer is in plain-text mode (FIX-011
+        pre-send check): an active image-generation tool pill left
+        over from an earlier turn routes the ask into the image
+        pipeline, which is how the stub was produced. Returns True
+        when text mode is verified (no pill, or a pill found and
+        cleared and re-verified), False when a pill is active and
+        could not be cleared, None when the composer cannot be
+        located at all (mode unverifiable — the caller must not
+        submit). Selector logging is deliberate: when the pill's
+        shape changes, the log is what the next fix reads."""
+        pill_selectors = (
+            "button[aria-pressed='true'][aria-label*='image' i]",
+            "button[aria-pressed='true'][aria-label*='Create images' i]",
+            "[data-test-id*='image' i][aria-pressed='true']",
+        )
+        try:
+            composer = self._page.locator(
+                "rich-textarea div[contenteditable='true'], "
+                "div[contenteditable='true'][role='textbox']").first
+            if composer.count() == 0:
+                self.log("gemini-browser: text-mode check — composer not locatable (mode unverifiable)")
+                return None
+        except Exception:
+            return None
+        for sel in pill_selectors:
+            try:
+                pill = self._page.locator(sel).first
+                if pill.count() > 0 and pill.is_visible():
+                    self.log(f"gemini-browser: text-mode check — image tool pill active ({sel}); attempting to clear")
+                    # A selected tool pill toggles off by clicking it
+                    # again; some shapes expose a remove (x) control.
+                    try:
+                        pill.click(timeout=2000)
+                    except Exception:
+                        remove = pill.locator("button").first
+                        remove.click(timeout=2000)
+                    self._page.wait_for_timeout(400)
+                    if pill.count() > 0 and pill.is_visible():
+                        self.log("gemini-browser: text-mode check — pill still active after the clear attempt")
+                        return False
+                    self.log("gemini-browser: text-mode check — pill cleared; text mode verified")
+                    return True
+            except Exception:
+                continue
+        return True
+
+    def _start_fresh_conversation(self):
+        """Reset to a fresh conversation for the FIX-011
+        reset-and-retry: navigate to the app root (the same target
+        open() uses) and wait for the composer. Raises on failure —
+        a retry that could not actually reset must not silently
+        re-ask in the contaminated conversation."""
+        self._page.goto(APP_URL, wait_until="domcontentloaded", timeout=45000)
+        self._page.locator(
+            "rich-textarea div[contenteditable='true'], "
+            "div[contenteditable='true'][role='textbox']"
+        ).first.wait_for(state="visible", timeout=15000)
 
     def _await_response(self, timeout_s, baseline=None):
         """Wait for the NEW turn's answer, gated on the pre-send

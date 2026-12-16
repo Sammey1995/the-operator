@@ -725,3 +725,131 @@ decision points decided the same evening):
    ten panels) exists. Option C (a supervised AI driver) is kept as a
    later experiment; building any of it requires an explicit Decision 4
    reversal, recorded the same way, before the fact.
+
+---
+
+## Addendum (Dec 13, 2026) — the five-seat default panel (`panel_consult`)
+
+Samuel's directions (Dec 13, 2026, 21:34–21:39 CST, during the
+banana-counter consult):
+
+1. **The panel's membership is defined in the program.** A seat
+   registry (`SEATS` in `operator/panel.py`) names the panel's voices —
+   an engine, its route, its model — and `DEFAULT_SEATS` fixes the
+   default panel at five: `gemini-hydrogen` and `gemini-neon` (the
+   Gemini web UI's two picker families, browser route), `gemini-api`
+   (Gemini on its API route, a first-class seat of its own — not a
+   fallback of the browser seats and not constructed ad hoc by a
+   consult that wants it), `chatgpt`, and `perplexity`. A consult
+   with no seat selection runs all five, on every install. An
+   install's config may carry a standing variation (the `panel`
+   section), but the built-in default is the five.
+2. **`panel_consult` exists, and is one mechanical round.** The same
+   prompt goes to every selected seat; answers return labeled by
+   seat, in panel order, in a result whose `rounds` carry the
+   panel-record shape so a finished consult feeds `panel_judge`
+   unchanged. Seats are route-pinned (a browser seat never falls back
+   to the API — that behavior belongs to the combined `ask_gemini`,
+   a different question), and a seat that cannot speak returns its
+   failure as its entry. Decision 4 is NOT reversed: no cross-talk,
+   no consensus step, no tally, and `panel_consult` never invokes
+   the judge — the Dec 11 addendum's `panel_consult` exclusion
+   assertion in the suite is replaced by tests pinning exactly those
+   absences.
+3. **Thinking defaults: Medium, in every role.** Neon and Hydrogen
+   answer at Medium by default — including when a seat judges. The
+   banana-counter consult's Neon-on-High judging was a one-time
+   designation for that single consult (Samuel, 21:32 CST), and his
+   21:39 correction is explicit: it does NOT become a judge default,
+   or any default. Per-run overrides (`--model seat=model`, the
+   `models` argument) remain available whenever Samuel designates
+   one for a run; they resolve at ask time and are never written
+   back. Defaults change only on a specific designation of a default
+   change.
+
+## Addendum (Dec 14, 2026) — the Firefox/Marionette backend (Perplexity first)
+
+Samuel directed (Dec 14, 2026) that the Firefox route built on the
+Mint VM (Xvfb :98, Firefox, Marionette on 127.0.0.1:2828) be integrated
+into The Operator as a selectable browser backend, with a comparative
+test (Firefox/Marionette vs Chrome) to follow before any default is
+reconsidered. Design points, as built:
+
+1. **Selection is config, and the default did not move.** The
+   Perplexity engine reads `perplexity.backend`: `"mcp"` (the
+   incumbent perplexity-web-mcp/Chromium route) or `"marionette"`.
+   `DEFAULT_CONFIG`, `config.example.json`, and the engine's own
+   fallback all keep `"mcp"`. Choosing Firefox is a per-install,
+   per-engine opt-in (`perplexity.marionette.host/.port` beside it).
+   This is the defaults rule applied: integration is not designation.
+2. **The session layer mirrors the Playwright interface.** 
+   `switchboard/marionette_session.py` implements the wire protocol
+   directly (no new dependency) and exposes the operations the
+   engines already use (`goto`, `url`, `text`, `evaluate`,
+   `find_element(s)`, `type_first`, `click_first`, `press_enter`,
+   `click_button`, `wait`), so an engine port is a choreography
+   change, not an interface change. Only Perplexity is ported in this
+   pass (`switchboard/perplexity_marionette.py`); the Gemini web
+   choreography is not, and ChatGPT (CDP) is untouched.
+3. **Failure vocabularies stay separate.** The Chromium failsafe
+   (`browser_launch_died`) keeps its exact launch-death signature and
+   is never fed by this backend. Marionette failures are their own:
+   transport death → `MarionetteUnavailable` (engine status
+   `unavailable`), a Cloudflare challenge → a named challenge error,
+   a login wall → `needs_signin`. Results carry `route: "marionette"`
+   so records show which browser answered.
+4. **Prompt delivery is verified, never assumed.** Perplexity's
+   rich-text composer provably drops bulk keystrokes and ignores DOM
+   writes (Dec 14: an ask went out as the one-character question
+   "W"). The backend delivers via a synthetic `insertText` event,
+   falls back to per-character typing with fresh element lookups,
+   re-reads the composer after each route, and refuses to submit a
+   prompt the box does not verifiably hold.
+5. **Sessions are the owner's.** The backend never signs in. The
+   Dec 14 cookie transplant (Chrome profiles → Firefox
+   `cookies.sqlite`, browser-oracle route, values never printed)
+   carried Perplexity's session successfully; ChatGPT's and Google's
+   did not hold in Firefox (device-bound sessions), so on those
+   services the Firefox route reports `needs_signin` until the owner
+   signs in manually in the `muse-worker` profile.
+
+## Addendum (Dec 14, 2026, later) — Gemini on the Marionette backend; ChatGPT assessed
+
+Samuel's follow-up to the Perplexity pass: "Port Gemini too and I'll
+sign in in Firefox, then compare everything." The Gemini browser
+engine now has the same selectable second backend
+(`gemini.browser.backend`: "playwright" default | "marionette"), so
+the Firefox-vs-Chrome comparison can cover both browser-driven seats
+once Samuel signs into Google in the `muse-worker` profile.
+
+1. **Reuse the page knowledge; port only the transport.**
+   `switchboard/gemini_marionette.py` imports gemini_web's selectors,
+   in-page scripts, picker helpers, and `resolve_model_selection`
+   unchanged, and re-expresses only the operations Marionette phrases
+   differently (element ids instead of locators, script bodies with
+   `arguments` instead of function evaluates, polled in-page probes
+   instead of timed visibility checks). Model selection and refusal
+   detection are therefore the same code on both backends, not two
+   implementations that can drift.
+2. **Transport death is a first-class verdict on this backend.**
+   `MarionetteUnavailable` subclasses `MarionetteError`, so a narrow
+   probe catch swallows it unless it re-raises first — the port's
+   rule is that EVERY catch in the module re-raises it, so a dead
+   Firefox reports `unavailable` (in Marionette's words, unlatched)
+   and never a misleading `needs_signin` or a budget burned polling a
+   corpse. The Chromium launch-death failsafe is never fed by this
+   backend, exactly as with Perplexity's.
+3. **Named gaps stay named.** The send-path capture is Playwright/CDP
+   machinery with no Marionette equivalent and is not ported (it is
+   observational; every correctness gate is). Hover and point clicks
+   are dispatched-event stand-ins in the same fallback positions;
+   success is judged by read-back, not by the click. `bring_to_front`
+   is a no-op by design on a single-window route display.
+4. **ChatGPT has no Marionette variant, by architecture.**
+   `chatgpt_engine.py` is an MCP-client adapter: the external
+   `chatgpt-automation-mcp` server owns the browser (Chrome over
+   CDP) and the panel code holds no choreography to port. A Firefox
+   ChatGPT seat would be a new direct engine written from scratch,
+   not a port — a separate decision, and a premature one while the
+   Firefox ChatGPT session does not hold and the owner's manual
+   sign-in is pending.

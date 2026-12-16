@@ -148,6 +148,35 @@ class _SessionHolder:
             # session's model=None (no selection) behavior.
             return session.ask(req.get("prompt", ""), timeout_s=int(req.get("timeout_s", 300)),
                                model=req.get("model"))
+        if op == "answer_diagnostics":
+            # FIX-011 (Dec 15, 2026): completion evidence for the
+            # engine's read-side guard, proxied like everything else
+            # — the guard runs in the engine process, the page lives
+            # here. Sessions older than the probe simply lack the
+            # method; the engine treats that as unknown evidence.
+            method = getattr(session, "answer_diagnostics", None)
+            if not callable(method):
+                return {"generation_active": None, "finished_affordances": None}
+            return method()
+        if op == "ensure_text_mode":
+            # FIX-011 pre-send text-mode verification (see
+            # gemini_web._ensure_text_mode). None = unverifiable.
+            method = getattr(session, "_ensure_text_mode", None)
+            if not callable(method):
+                return None
+            return method()
+        if op == "start_fresh_conversation":
+            # FIX-011 reset-and-retry: raises here surface to the
+            # engine as a failed reset, which denies the retry.
+            method = getattr(session, "_start_fresh_conversation", None)
+            if not callable(method):
+                raise RuntimeError("session cannot start a fresh conversation")
+            method()
+            return True
+        if op == "rollback_resends_used":
+            # FIX-003/FIX-011 shared-budget accounting: the rollback
+            # counter lives on the real session in this process.
+            return int(getattr(session, "_rollback_resends_used", 0) or 0)
         if op == "server_state":
             # Diagnostic probe (Dec 7, 2026): the server-side half
             # of the Gemini send-drop diagnosis — after a dropped
@@ -213,9 +242,21 @@ class _LifecycleLog:
                 tail = fh.read().decode("utf-8", "replace")
             for line in reversed(tail.strip().splitlines()):
                 try:
-                    return json.loads(line)
+                    record = json.loads(line)
                 except ValueError:
                     continue
+                # FIX-033 rider (Dec 15, 2026): a line that parses but
+                # is not an object (a foreign or corrupt `42` in the
+                # tail) is skipped exactly like an unparseable one —
+                # the caller (_assess_previous_exit) does
+                # last.get("kind") unguarded, so returning a non-dict
+                # here would crash the NEXT worker at startup, the
+                # least diagnosable failure this file can produce.
+                # The defined fallback: the most recent DICT record,
+                # or None when the tail holds none.
+                if not isinstance(record, dict):
+                    continue
+                return record
         except OSError:
             pass
         return None
@@ -301,9 +342,40 @@ def _reply(req, ok, value):
     # a browser exception can carry a whole page dump, and the reply line
     # is a protocol frame, not a log — the full detail belongs in the
     # worker's stderr log, not in a frame the caller must parse.
+    # FIX-033 (Dec 15, 2026): the id is read defensively — _reply is
+    # called from error handlers, and a handler that re-raises on the
+    # value it was reporting is how the stdio loop used to die on a
+    # non-object request (req.get("id") raising AttributeError inside
+    # the except block). The serving loops now door-check before
+    # dispatch, but a known re-raise must not be left inside an error
+    # handler behind a single gate: any future caller (a refactor, a
+    # synthetic internal error) would re-trigger the exact death. A
+    # non-dict req simply has no id to echo, so it degrades to None.
+    req_id = req.get("id") if isinstance(req, dict) else None
     if ok:
-        return {"id": req.get("id"), "ok": True, "result": value}
-    return {"id": req.get("id"), "ok": False, "error": str(value)[:500]}
+        return {"id": req_id, "ok": True, "result": value}
+    return {"id": req_id, "ok": False, "error": str(value)[:500]}
+
+
+def _log_dropped_frame(req, raw):
+    # FIX-033 (Dec 15, 2026): a dropped non-object frame must stay
+    # observable even though the wire answer is silence — stderr is
+    # this worker's log channel in both transports (on the stdio
+    # transport stdout is protocol, so nothing diagnostic may ever go
+    # there). The format is the combined pass's unified bad-frame
+    # format (component prefix, reason, parsed type, byte length,
+    # escaped preview). The RAW input is sliced BEFORE escaping, and
+    # ascii() — never str() or repr() of the parsed value — does the
+    # escaping, so a huge frame cannot blow up memory materializing a
+    # repr and control characters (\n, \r, ANSI) cannot inject forged
+    # lines into the log.
+    if isinstance(raw, bytes):
+        nbytes, preview = len(raw), ascii(raw[:160])
+    else:
+        nbytes = len(raw.encode("utf-8", "replace"))
+        preview = ascii(raw[:160])
+    print(f"worker: dropped non-object frame (type={type(req).__name__}, "
+          f"bytes={nbytes}, preview={preview})", file=sys.stderr, flush=True)
 
 
 def _serve_stdio(holder, lifecycle=None):
@@ -314,6 +386,19 @@ def _serve_stdio(holder, lifecycle=None):
         try:
             req = json.loads(line)
         except ValueError:
+            continue
+        # FIX-033 (Dec 15, 2026): the door check — a line that parses
+        # but is not an object ([1,2], 42, null, ...) is a parse-class
+        # failure, not a request: it has no op and no id, nothing
+        # dispatchable and nothing addressable for a reply, so it
+        # takes the parse-failure path (silent skip) exactly like a
+        # garbled line. Without it, req.get("op") below raised
+        # AttributeError, the except handler answered via _reply —
+        # whose own req.get("id") re-raised inside the handler — and
+        # the worker died on one wrong-shaped line. Past this point
+        # the whole loop may assume req is a dict.
+        if not isinstance(req, dict):
+            _log_dropped_frame(req, line)
             continue
         try:
             if req.get("op") == "close":
@@ -383,39 +468,80 @@ def _serve_socket(holder, sock_path, lifecycle=None):
                 # S24, Dec 2 2026: a killed login process left an op
                 # failing, the error reply hit the dead socket, and the
                 # resulting BrokenPipeError killed the daemon.)
+                # FIX-033 (Dec 15, 2026): the inner guards below cover
+                # read+parse and dispatch, but a failure in the seam
+                # between them (an unserializable dispatch result
+                # raising TypeError inside _send, which swallows only
+                # OSError) would still escape the with-block, hit the
+                # finally, and tear down the listener. This OUTER
+                # per-connection guard makes listener teardown
+                # unreachable from any single request: whatever one
+                # connection does, the loop logs it and accepts the
+                # next. _TerminateSignal is re-raised untouched — a
+                # signal landing mid-request must still unwind into
+                # main()'s graceful-close path, not be eaten as a
+                # per-request error.
                 try:
-                    raw = _read_line(conn)
-                    if not raw:
+                    try:
+                        raw = _read_line(conn)
+                        if not raw:
+                            continue
+                        req = json.loads(raw.decode("utf-8"))
+                        # FIX-033 door check, inside the parse guard:
+                        # a request that parses but is not an object
+                        # ([1,2], 42, null, ...) is a parse-class
+                        # failure — no op, no id, nothing dispatchable
+                        # and nothing addressable for a reply — so it
+                        # takes the parse-failure path: this connection
+                        # closes with zero reply bytes and the daemon
+                        # keeps serving. Without it, req.get("op")
+                        # below raised AttributeError OUTSIDE every
+                        # guard, the finally closed the listener and
+                        # unlinked the socket, and one wrong-shaped
+                        # line killed the resident daemon and its
+                        # browser session. (op dispatch itself needs
+                        # no type gate: dispatch compares op with an
+                        # == chain, never a hash, so an unhashable op
+                        # already degrades to the ok:False "unknown
+                        # op" envelope — and gating op=None would
+                        # change that envelope observable.)
+                        if not isinstance(req, dict):
+                            _log_dropped_frame(req, raw)
+                            continue
+                    except Exception:
                         continue
-                    req = json.loads(raw.decode("utf-8"))
-                except Exception:
+                    op = req.get("op")
+                    if op == "close":
+                        # A panel process finishing must NOT end the resident
+                        # session — that is the entire point of the daemon.
+                        _send(conn, req, True, True)
+                        continue
+                    if op == "shutdown":
+                        # Close BEFORE the ack (reversed from the original
+                        # order, Dec 11, 2026): the ack now means "the
+                        # browser has gracefully closed and the profile was
+                        # verified released", which is the only meaning a
+                        # disciplined shutdown may carry — an ack sent first
+                        # let the caller (panel-worker's stop) proceed to
+                        # kill the worker's process tree while the browser
+                        # was still mid-close, racing the cookie flush this
+                        # design exists to protect. The engine's shutdown
+                        # timeout (15 s) budgets for it: the session's
+                        # release wait is capped at 8 s.
+                        _close_with_record(holder, lifecycle, "shutdown_op", planned=True)
+                        _send(conn, req, True, True)
+                        return 0
+                    try:
+                        result = holder.dispatch(req)
+                        _send(conn, req, True, result)
+                    except Exception as exc:  # noqa: BLE001 - report, keep serving
+                        _send(conn, req, False, exc)
+                except _TerminateSignal:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one request must never tear down the listener (see above)
+                    print(f"worker: per-connection error dropped: "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                     continue
-                op = req.get("op")
-                if op == "close":
-                    # A panel process finishing must NOT end the resident
-                    # session — that is the entire point of the daemon.
-                    _send(conn, req, True, True)
-                    continue
-                if op == "shutdown":
-                    # Close BEFORE the ack (reversed from the original
-                    # order, Dec 11, 2026): the ack now means "the
-                    # browser has gracefully closed and the profile was
-                    # verified released", which is the only meaning a
-                    # disciplined shutdown may carry — an ack sent first
-                    # let the caller (panel-worker's stop) proceed to
-                    # kill the worker's process tree while the browser
-                    # was still mid-close, racing the cookie flush this
-                    # design exists to protect. The engine's shutdown
-                    # timeout (15 s) budgets for it: the session's
-                    # release wait is capped at 8 s.
-                    _close_with_record(holder, lifecycle, "shutdown_op", planned=True)
-                    _send(conn, req, True, True)
-                    return 0
-                try:
-                    result = holder.dispatch(req)
-                    _send(conn, req, True, result)
-                except Exception as exc:  # noqa: BLE001 - report, keep serving
-                    _send(conn, req, False, exc)
     finally:
         try:
             srv.close()

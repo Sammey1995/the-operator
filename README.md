@@ -37,6 +37,7 @@ Exposed identically through an MCP server and a CLI:
 | `ask_chatgpt` | Ask ChatGPT (managed subprocess of the ChatGPT MCP; needs its Chrome/CDP session up and signed in) |
 | `ask_perplexity` | Ask Perplexity (managed subprocess of the patched Perplexity MCP; can continue an existing thread by URL) |
 | `panel_status` | Per-engine state — `ready` / `needs_signin` / `unavailable` / `error` — with a one-line reason each; also carries the TokenCrunch tool's status entry |
+| `panel_consult` | One round with the panel (Dec 13, 2026): the same prompt to every selected seat, answers labeled by seat. No seats named = the default panel, **all five seats** — `gemini-hydrogen` and `gemini-neon` (browser route, Medium thinking by default), `gemini-api` (the API route as its own seat), `chatgpt`, `perplexity`. Per-run model overrides apply to that run only |
 | `tokencrunch_compress` | TokenCrunch (a tool, not an AI): losslessly restructure one JSON text (TOON / Headroom / Pipeline), returning the engine's verdict record and the output when it verifies |
 | `tokencrunch_verify` | Verify a claimed TokenCrunch output against its input via the decode-side proofs (decompression inside verify) |
 
@@ -52,8 +53,11 @@ Every ask returns the same shape:
 isn't up or a session has expired, it says so plainly instead of retrying or
 faking it. (Browser auto-launch is a planned later phase.)
 
-There is deliberately **no consensus/panel-vote tool**. Cross-AI panel
-rounds are carried by the driving agent itself, using the ask tools.
+There is deliberately **no consensus/panel-vote machinery**.
+`panel_consult` runs exactly one mechanical round — every seat answers
+the same prompt, independently — and rounds beyond the first are still
+carried by the driving agent itself, using the ask tools. Judging a
+finished panel is `panel_judge`'s separate, explicit step.
 
 ## Quick start
 

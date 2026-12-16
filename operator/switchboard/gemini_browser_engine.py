@@ -26,6 +26,23 @@ persisted cooldown, one attempt per window, stop on any challenge,
 every attempt on the lifecycle record, failures raising an alert on
 this engine's status dict. It is off by default and changes nothing on
 installs that do not opt in.
+
+Firefox/Marionette backend (added Dec 14, 2026, Samuel's direction):
+the browser config's 'backend' key selects the session this adapter
+drives — "playwright" (the default; everything above) or "marionette",
+which drives Firefox over the Marionette protocol via
+gemini_marionette.py instead of a Playwright/Chromium session. The
+choice is per-install config, never a code default change: an install
+that does not name the backend gets exactly the behavior it has always
+had. The two backends share this adapter's response shapes and status
+vocabulary, and a result served by Firefox reports route "marionette"
+— the same route-reporting habit as the failsafe. The worker/daemon
+launch routes and the launch-death failsafe belong to the
+Playwright/Chromium backend only: the Marionette route's browser is
+the already-running route Firefox, so there is no launch to die and
+nothing to fail over to — its transport failures are reported in
+Marionette's own vocabulary (MarionetteUnavailable -> this adapter's
+'unavailable' state) and never feed the launch-death detector.
 """
 
 import json
@@ -36,13 +53,20 @@ import shutil
 import subprocess
 import threading
 import time
+import traceback
 
+from ..answer_guards import classify_gemini_answer, classify_ui_stub
 from ..credentials import CredentialsError, generate_totp_code, load_credentials
 from .common import looks_like_refusal, response
-from .gemini_web import resolve_model_selection
+from .gemini_web import (
+    SyncInAsyncContextError,
+    SyncPlaywrightAlreadyActiveError,
+    resolve_model_selection,
+)
 from .google_login import NEEDS_CODE, NEEDS_MANUAL, OK as LOGIN_OK, GoogleLoginFlow
+from .marionette_session import MarionetteUnavailable
 from .perplexity_engine import browser_launch_died
-from .profile_guard import assert_dedicated_profile, resolve_dedicated_profile
+from .profile_guard import ProfileInUseError, assert_dedicated_profile, resolve_dedicated_profile
 from .relogin_fallback import ReloginGuard
 
 ENGINE = "gemini"
@@ -162,6 +186,34 @@ class _WorkerSession:
 
     def ask(self, prompt, timeout_s=300, model=None):
         return self._call("ask", timeout_s + 120, prompt=prompt, timeout_s=timeout_s, model=model)
+
+    # FIX-003/FIX-011 guard probes (Dec 15, 2026): the engine's
+    # read-side guards run in this process, but the page lives in
+    # the worker — these proxy the session's probe methods over the
+    # same pipe as ask. A worker older than the ops answers with an
+    # "unknown op" error; the engine treats that as unknown evidence
+    # (diagnostics) or unverifiable mode (text mode), never as a
+    # guessed value.
+    def answer_diagnostics(self):
+        try:
+            return self._call("answer_diagnostics", 60) or {}
+        except Exception:
+            return {"generation_active": None, "finished_affordances": None}
+
+    def _ensure_text_mode(self):
+        try:
+            return self._call("ensure_text_mode", 60)
+        except Exception:
+            return None
+
+    def _start_fresh_conversation(self):
+        return self._call("start_fresh_conversation", 60)
+
+    def rollback_resends_used(self):
+        try:
+            return int(self._call("rollback_resends_used", 30) or 0)
+        except Exception:
+            return 0
 
     def login_page(self):
         return _RemoteLoginPage(self)
@@ -350,6 +402,32 @@ class _DaemonSession:
     def ask(self, prompt, timeout_s=300, model=None):
         return self._call("ask", timeout_s + 120, retry=False, prompt=prompt, timeout_s=timeout_s, model=model)
 
+    # FIX-003/FIX-011 guard probes (Dec 15, 2026): same proxy set as
+    # _WorkerSession. start_fresh_conversation is side-effecting, so
+    # it passes retry=False like ask: re-sending a timed-out reset
+    # could navigate twice and the caller would not know which
+    # conversation it landed in.
+    def answer_diagnostics(self):
+        try:
+            return self._call("answer_diagnostics", 60) or {}
+        except Exception:
+            return {"generation_active": None, "finished_affordances": None}
+
+    def _ensure_text_mode(self):
+        try:
+            return self._call("ensure_text_mode", 60)
+        except Exception:
+            return None
+
+    def _start_fresh_conversation(self):
+        return self._call("start_fresh_conversation", 60, retry=False)
+
+    def rollback_resends_used(self):
+        try:
+            return int(self._call("rollback_resends_used", 30) or 0)
+        except Exception:
+            return 0
+
     def login_page(self):
         return _RemoteLoginPage(self)
 
@@ -367,7 +445,19 @@ class _DaemonSession:
 
 def create_session(browser_cfg, log):
     """Session factory (module-level so offline tests can substitute a
-    fake). Raises ImportError when Playwright is not installed here."""
+    fake). Raises ImportError when Playwright is not installed here.
+
+    Backend selection (Dec 14, 2026): the browser config's 'backend'
+    key — "playwright" unless the install explicitly names
+    "marionette", in which case the session is the Firefox/Marionette
+    one (gemini_marionette.py) built from the 'marionette' sub-config
+    (host/port). The Marionette session needs no profile guard: it
+    adopts the already-running route Firefox and its prepared
+    profile, and launches nothing itself."""
+    if str(browser_cfg.get("backend") or "playwright").strip().lower() == "marionette":
+        from .gemini_marionette import MarionetteGeminiSession
+
+        return MarionetteGeminiSession(browser_cfg.get("marionette") or {}, log=log)
     from .gemini_web import PlaywrightGeminiSession
 
     return PlaywrightGeminiSession(
@@ -390,6 +480,12 @@ class GeminiBrowserEngine:
         self.cfg = cfg
         self.log = log
         self.browser_cfg = cfg.get("browser") or {}
+        # Browser backend: "playwright" unless the install's config
+        # explicitly selects "marionette" (see the module docstring).
+        # Read once at construction — a running engine never swaps
+        # backends mid-life, the same way the Perplexity engine reads
+        # its backend.
+        self.backend = str(self.browser_cfg.get("backend") or "playwright").strip().lower()
         self._session = None
         self._unavailable_reason = None
         self._lock = threading.RLock()
@@ -401,6 +497,14 @@ class GeminiBrowserEngine:
         self._route = {"kind": "standard"}
         self._failsafe_tried = False
         self._adopt_cached_route()
+        if self.backend == "marionette":
+            # The cached route (if any) belongs to the
+            # Playwright/Chromium backend's launch machinery; on the
+            # Marionette backend there is no launch route at all —
+            # the session adopts the running route Firefox (see
+            # _get_session) — so a stale cache must not leak its
+            # "failsafe" wording into this backend's results.
+            self._route = {"kind": "standard"}
 
     # -- failsafe route state --------------------------------------------------
     def _state_path(self):
@@ -442,6 +546,12 @@ class GeminiBrowserEngine:
             self.log(f"gemini-browser: could not write route state file: {exc}")
 
     def _route_label(self):
+        if self.backend == "marionette":
+            # A Firefox-served result says so, like the failsafe's
+            # results say so: the comparative record Samuel is
+            # building (Firefox vs Chrome) is only readable if the
+            # route is on every result.
+            return "marionette"
         return "browser" if self._route["kind"] == "standard" else "failsafe:browser"
 
     def _daemon_socket_path(self, route):
@@ -563,6 +673,30 @@ class GeminiBrowserEngine:
 
     # -- session management --------------------------------------------------
     def _get_session(self):
+        if self.backend == "marionette":
+            # The Marionette backend's whole session story: adopt the
+            # already-running route Firefox through the factory. The
+            # worker/daemon routes and the launch-death failsafe
+            # below exist for a browser this process LAUNCHES; this
+            # backend launches nothing, so none of that machinery may
+            # engage — a cached worker route or a daemon setting in
+            # the same config is simply not this backend's business.
+            if self._session is not None:
+                return self._session
+            if self._unavailable_reason is not None:
+                raise RuntimeError(self._unavailable_reason)
+            # A transport failure here (the route Firefox is not up,
+            # or its Marionette endpoint is gone) propagates AS
+            # MarionetteUnavailable: status()/ask()/login() map that
+            # type to their 'unavailable' shapes, and nothing is
+            # latched — the route may come up later, and the next
+            # call must be free to find it (the Perplexity backend's
+            # drop-and-retry discipline, not the Playwright-missing
+            # case's permanent _unavailable_reason).
+            session = create_session(self.browser_cfg, self.log)
+            session.open()
+            self._session = session
+            return session
         if self._session is not None:
             return self._session
         if self._unavailable_reason is not None:
@@ -612,6 +746,69 @@ class GeminiBrowserEngine:
                 "the API route is unaffected"
             )
         return f"browser session failed: {text[:240]}"
+
+    # -- FIX-010 session-failure classification (Dec 15, 2026) ---------
+
+    def _classify_session_failure(self, exc):
+        """Classify a session-establishment failure for the record.
+
+        Returns (failure, holder): failure is a seat-taxonomy value,
+        or None for the generic error path; holder carries contention
+        metadata for seat_busy. Two families must never be recorded
+        as plain seat errors (the Dec 14, 2026 incident recorded both
+        as answer failures):
+
+        * An orphaned Chromium holding the seat's profile
+          (ProfileInUseError) is CONTENTION — seat_busy, with the
+          orphan's PIDs as the holder. The seat lock cannot see this
+          holder (its driver is dead; the lock already released).
+        * The sync-in-asyncio failure — this sync-API session
+          invoked from a running asyncio loop — is INFRASTRUCTURE:
+          seat_infra_error. The engine logs the full traceback for
+          this family (see _log_failure_traceback): the research
+          flagged the sync-fallback causal account as plausible,
+          not proven, and the traceback is the proof artifact.
+
+        Matching is by type for the in-process route and by message
+        marker for the worker routes, whose errors cross the process
+        boundary as strings. Neither family's message carries the
+        launch-death signature, so neither can engage the browser
+        failsafe — that detector stays keyed to its signature only.
+        """
+        text = str(exc)
+        if isinstance(exc, ProfileInUseError):
+            return "seat_busy", {"orphan_browser_pids": [h.get("pid") for h in exc.holders],
+                                 "profile_dir": exc.profile_dir}
+        if "already held by live browser process" in text:
+            return "seat_busy", {"orphan_browser": text[:240]}
+        if isinstance(exc, (SyncInAsyncContextError, SyncPlaywrightAlreadyActiveError)) or (
+            "sync api" in text.lower() and "asyncio loop" in text.lower()
+        ) or "playwright-guard capture" in text.lower():
+            # FIX-010: both guard errors are infra errors, never seat
+            # answer failures — B1 (caller brought a loop) and B2 (an
+            # earlier start on the thread was never stopped) alike.
+            # The capture marker covers the worker routes, where the
+            # guard's errors cross the process boundary as strings and
+            # the B2 message does not contain the sync/async phrase
+            # pair the older marker keys on.
+            return "seat_infra_error", None
+        return None, None
+
+    def _log_failure_traceback(self, exc):
+        """Log the active exception's full traceback, line by line.
+
+        Instrumentation, not decoration: session failures were
+        historically stringified at this layer, which threw away
+        exactly the evidence needed to prove how a failure arose
+        (the FIX-010 sync-in-async chain was debated for a full
+        research round because no traceback existed). The seat log
+        is the diagnostic record; a traceback there costs lines and
+        saves a research round."""
+        try:
+            for line in traceback.format_exc().rstrip().splitlines():
+                self.log(f"gemini-browser: traceback: {line}")
+        except Exception:
+            self.log(f"gemini-browser: traceback unavailable for {exc!r}")
 
     # -- guarded re-login fallback ---------------------------------------------
     def _relogin_guard(self):
@@ -716,9 +913,32 @@ class GeminiBrowserEngine:
                 session = self._get_session()
                 signed = session.signed_in()
             except Exception as exc:
+                if isinstance(exc, MarionetteUnavailable):
+                    # The Firefox route's transport died (at open, or
+                    # mid-probe). Mapped in Marionette's own terms to
+                    # this adapter's 'unavailable' — never into the
+                    # launch-death failsafe below, which keys on a
+                    # Chromium signature this error cannot carry.
+                    return {"engine": ENGINE, "state": "unavailable",
+                            "detail": f"Firefox/Marionette backend unreachable: {exc}",
+                            "elapsed_s": round(time.time() - started, 2), "route": self._route_label()}
                 if self._unavailable_reason is not None:
                     return {"engine": ENGINE, "state": "unavailable", "detail": self._unavailable_reason,
                             "elapsed_s": round(time.time() - started, 2), "route": self._route_label()}
+                # FIX-010: as in ask() — an orphaned browser on the
+                # profile and the sync-in-asyncio failure carry their
+                # taxonomy values in the status record too, so a
+                # health check never reports contention as breakage.
+                failure, holder = self._classify_session_failure(exc)
+                if failure is not None:
+                    if failure == "seat_infra_error":
+                        self._log_failure_traceback(exc)
+                    out = {"engine": ENGINE, "state": "error", "detail": self._launch_note(exc),
+                           "failure": failure,
+                           "elapsed_s": round(time.time() - started, 2), "route": self._route_label()}
+                    if holder:
+                        out["holder"] = holder
+                    return out
                 if browser_launch_died(str(exc)) and self._engage_failsafe(str(exc)):
                     return self.status()
                 return {"engine": ENGINE, "state": "error", "detail": self._launch_note(exc),
@@ -792,7 +1012,278 @@ class GeminiBrowserEngine:
         return out
 
     # -- ask ---------------------------------------------------------------------
-    def ask(self, prompt, model=None, timeout_s=300):
+    def _session_rollback_used(self, session):
+        """Rollback re-sends the session reports for its latest ask.
+
+        The value is deliberately read defensively: direct sessions
+        expose the counter, remote worker/daemon proxies may expose
+        it through their protocol, and test doubles may not model it
+        at all. An absent counter is treated as zero rather than
+        allowed to disable the guard — the guard's own retry count
+        still bounds this layer, and the session retains its own
+        internal cap on every individual ask.
+        """
+        # Remote proxies expose the counter as a method (the value
+        # lives in the worker process); direct sessions carry it as
+        # an attribute. Either shape is read the same way here.
+        method = getattr(session, "rollback_resends_used", None)
+        if callable(method):
+            try:
+                return max(0, int(method() or 0))
+            except MarionetteUnavailable:
+                raise
+            except Exception:
+                return 0
+        try:
+            return max(0, int(getattr(session, "_rollback_resends_used", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _session_diagnostics(self, session):
+        """Best-effort completion evidence from a session.
+
+        Direct sessions implement answer_diagnostics(); remote and
+        Marionette sessions may add the same method later. Unknown
+        evidence stays None. It must never be coerced to False: the
+        FIX-011 rule distinguishes "verified finished" from "could
+        not tell", and treating a transport limitation as a failed
+        completion test would manufacture stub verdicts.
+        """
+        method = getattr(session, "answer_diagnostics", None)
+        if not callable(method):
+            return {"generation_active": None, "finished_affordances": None,
+                    "provenance": None}
+        try:
+            diag = method() or {}
+        except MarionetteUnavailable:
+            # Transport death is the caller's 'unavailable' outcome,
+            # not missing evidence: a dead route must not be read as
+            # an unfinished answer or an unverifiable mode.
+            raise
+        except Exception as exc:
+            self.log(f"gemini-browser: answer diagnostics unavailable: {exc}")
+            return {"generation_active": None, "finished_affordances": None,
+                    "provenance": None}
+        return {
+            "generation_active": diag.get("generation_active"),
+            "finished_affordances": diag.get("finished_affordances"),
+            "provenance": diag.get("provenance"),
+        }
+
+    def _session_text_mode(self, session):
+        """The session's plain-text-mode verdict, or None when the
+        session cannot run the probe. For Hydrogen this distinction
+        is load-bearing: FIX-011 permits a reset-and-retry only when
+        text mode can actually be verified, so an old remote worker
+        without the probe must not be treated as verified."""
+        method = getattr(session, "_ensure_text_mode", None)
+        if not callable(method):
+            return None
+        try:
+            return method()
+        except MarionetteUnavailable:
+            raise
+        except Exception as exc:
+            self.log(f"gemini-browser: text-mode verification unavailable: {exc}")
+            return None
+
+    def _guarded_ask(self, session, prompt, timeout_s, selection, started,
+                     delivery="inline", expected_tokens=()):
+        """Ask once through the FIX-003/FIX-011 read-side guards.
+
+        Why this wrapper exists: session.ask() can faithfully return
+        page text that is not the model's answer — a generic Neon
+        defection (FIX-003) or a Hydrogen image-pipeline status label
+        (FIX-011). Returning either as status "ok" poisons the panel
+        record. This wrapper classifies every non-empty answer before
+        the engine is allowed to call it an answer.
+
+        Retry accounting is intentionally conservative and visible in
+        the result. Guard retries share the nominal two-resend budget
+        with rollback: before a guard retry, the allowance is
+        reduced by both guard retries already used and the rollback
+        count reported by the just-finished session ask. A Tier-1
+        retry changes delivery shape when the original was uploaded
+        (upload -> inline) because occurrence #7 proved the identical
+        consult could defect with an upload and answer fully inline.
+        The browser session's own ask API is text-only, so "inline"
+        is the only shape it can actually send; the result records
+        the shape change rather than pretending an upload was resent.
+
+        Hydrogen gets a pre-send text-mode check on every attempt.
+        If an image tool mode cannot be verified, the ask fails
+        before submission. A detected stub gets at most one
+        reset-and-retry, in a fresh conversation, and only when text
+        mode verifies. Exhausted or unretryable stubs return
+        failure="seat_ui_stub" with answer=None; Panel maps that
+        specific failure to its no_answer round status.
+
+        Refusals are never retried. Tier-2 suspicious-short answers
+        are returned with substance_gate="suspicious_short" so the
+        driver can refuse to count them as a vote without discarding
+        the evidence of what the seat said.
+        """
+        is_hydrogen = isinstance(selection, str) and selection.startswith("hydrogen")
+        current_delivery = str(delivery or "inline").lower()
+        guard_retries_used = 0
+        stub_retries_used = 0
+        delivery_retried = False
+
+        while True:
+            if is_hydrogen:
+                text_mode = self._session_text_mode(session)
+                if text_mode is not True:
+                    res = response(
+                        ENGINE, "error",
+                        error=("Gemini Hydrogen plain-text mode could not be "
+                               "verified before submission; the ask was not sent"),
+                        started=started)
+                    res["failure"] = "seat_ui_stub"
+                    res["panel_status"] = "no_answer"
+                    res["guard"] = {
+                        "verdict": "text_mode_unverified",
+                        "text_mode": text_mode,
+                        "guard_retries_used": guard_retries_used,
+                        "stub_retries_used": stub_retries_used,
+                    }
+                    res["route"] = self._route_label()
+                    return res
+
+            answer = session.ask(prompt, timeout_s=timeout_s, model=selection)
+            rollback_used = self._session_rollback_used(session)
+            answer = (answer or "").strip()
+            if not answer:
+                res = response(
+                    ENGINE, "error",
+                    error=("Gemini web returned no answer (its page structure "
+                           "may have changed, or the session expired)"),
+                    started=started)
+                res["failure"] = "seat_no_answer"
+                res["route"] = self._route_label()
+                return res
+
+            # FIX-011 runs before the generic defection classifier on
+            # Hydrogen: the incident text is a UI status label, not a
+            # model refusal/defection, and it has its own accounting.
+            if is_hydrogen:
+                diag = self._session_diagnostics(session)
+                stub = classify_ui_stub(
+                    answer,
+                    generation_active=diag.get("generation_active"),
+                    finished_affordances=diag.get("finished_affordances"),
+                    provenance=diag.get("provenance"))
+                if stub["stub"]:
+                    budget_left = 2 - guard_retries_used - rollback_used
+                    can_retry = stub_retries_used < 1 and budget_left > 0
+                    self.log(
+                        "gemini-browser: Hydrogen UI stub detected "
+                        f"(basis={','.join(stub['basis']) or 'unknown'}; "
+                        f"answer={answer!r}; retry={'yes' if can_retry else 'no'})")
+                    if can_retry:
+                        # The retry is allowed only in a genuinely
+                        # fresh conversation and only after text mode
+                        # verifies there. A session that cannot reset
+                        # or cannot verify mode does not get a retry
+                        # in the contaminated state.
+                        reset = getattr(session, "_start_fresh_conversation", None)
+                        if callable(reset):
+                            try:
+                                reset()
+                            except Exception as exc:
+                                self.log(f"gemini-browser: Hydrogen stub reset failed: {exc}")
+                                can_retry = False
+                        else:
+                            can_retry = False
+                        if can_retry and self._session_text_mode(session) is True:
+                            guard_retries_used += 1
+                            stub_retries_used += 1
+                            continue
+                    res = response(
+                        ENGINE, "error",
+                        error=("Gemini Hydrogen returned an image-UI status "
+                               "stub instead of a completed answer: "
+                               f"{answer!r} (basis: {', '.join(stub['basis'])})"),
+                        started=started)
+                    res["failure"] = "seat_ui_stub"
+                    res["panel_status"] = "no_answer"
+                    res["guard"] = {
+                        "verdict": "seat_ui_stub",
+                        "basis": stub["basis"],
+                        "diagnostics": diag,
+                        "guard_retries_used": guard_retries_used,
+                        "stub_retries_used": stub_retries_used,
+                        "rollback_resends_used": rollback_used,
+                    }
+                    res["route"] = self._route_label()
+                    return res
+
+            verdict = classify_gemini_answer(
+                answer, prompt, expected_tokens=expected_tokens)
+            if verdict["verdict"] == "refusal" or looks_like_refusal(answer):
+                res = response(ENGINE, "refused", answer=answer, started=started)
+                res["failure"] = "seat_refusal"
+                res["guard"] = verdict
+                res["route"] = self._route_label()
+                return res
+
+            if verdict["verdict"] == "tier1_defection":
+                budget_left = 2 - guard_retries_used - rollback_used
+                self.log(
+                    "gemini-browser: Tier-1 defection detected "
+                    f"(length={verdict['length']}, overlap={verdict['overlap']:.3f}, "
+                    f"delivery={current_delivery}, budget_left={budget_left})")
+                if budget_left > 0:
+                    # The original turn plainly posted: the defection
+                    # itself is the posted turn's answer. That is the
+                    # pre-retry check available at this layer; an
+                    # empty result is handled above as no-answer and
+                    # never enters this retry path.
+                    guard_retries_used += 1
+                    if current_delivery == "upload":
+                        current_delivery = "inline"
+                        delivery_retried = True
+                    continue
+                res = response(
+                    ENGINE, "error",
+                    error=("Gemini returned a generic defection instead of "
+                           "an answer after the shared re-send budget was "
+                           f"exhausted: {answer!r}"),
+                    started=started)
+                res["failure"] = "seat_error_boilerplate"
+                res["guard"] = {
+                    **verdict,
+                    "guard_retries_used": guard_retries_used,
+                    "rollback_resends_used": rollback_used,
+                    "delivery": current_delivery,
+                    "delivery_retried": delivery_retried,
+                }
+                res["route"] = self._route_label()
+                return res
+
+            status = "ok"
+            res = response(ENGINE, status, answer=answer, started=started)
+            if verdict["verdict"] == "tier2_suspicious":
+                # Tier 2 is log/flag only at the seat. The answer is
+                # preserved as evidence, but the flag is the contract
+                # the consult driver uses for its minimum-substance
+                # gate; silently treating it as an ordinary vote was
+                # the failure mode FIX-003 was filed to prevent.
+                res["substance_gate"] = "suspicious_short"
+                self.log(
+                    "gemini-browser: suspicious-short answer flagged "
+                    f"(length={verdict['length']}, overlap={verdict['overlap']:.3f})")
+            res["guard"] = {
+                **verdict,
+                "guard_retries_used": guard_retries_used,
+                "rollback_resends_used": rollback_used,
+                "delivery": current_delivery,
+                "delivery_retried": delivery_retried,
+            }
+            res["route"] = self._route_label()
+            return res
+
+    def ask(self, prompt, model=None, timeout_s=300, delivery="inline",
+            expected_tokens=()):
         started = time.time()
         # Model selection (Dec 6, 2026; the picker mechanics live in
         # gemini_web — see MODEL_SELECTIONS there). An ask-level model
@@ -848,20 +1339,40 @@ class GeminiBrowserEngine:
                     res = response(ENGINE, "needs_signin", error="no signed-in Gemini web session — run `panel.py login gemini` (supervised); sign-in is the owner's manual step", started=started)
                     res["route"] = self._route_label()
                     return res
-                answer = session.ask(prompt, timeout_s=timeout_s, model=selection)
+                return self._guarded_ask(
+                    session, prompt, timeout_s, selection, started,
+                    delivery=delivery, expected_tokens=expected_tokens)
             except Exception as exc:
+                if isinstance(exc, MarionetteUnavailable):
+                    # As in status(): the Firefox route's transport
+                    # death is 'unavailable' in its own words, never a
+                    # launch-death failsafe trigger.
+                    res = response(ENGINE, "unavailable", error=f"Firefox/Marionette backend unreachable: {exc}", started=started)
+                    res["route"] = self._route_label()
+                    return res
+                # FIX-010: contention (orphaned browser on the
+                # profile) and the sync-in-asyncio infrastructure
+                # failure are classified outcomes, not seat errors —
+                # see _classify_session_failure. The infra family's
+                # traceback is logged in full: it is the proof
+                # artifact for the causal chain.
+                failure, holder = self._classify_session_failure(exc)
+                if failure is not None:
+                    if failure == "seat_infra_error":
+                        self._log_failure_traceback(exc)
+                    res = response(ENGINE, "error", error=self._launch_note(exc), started=started)
+                    res["failure"] = failure
+                    if holder:
+                        res["holder"] = holder
+                    res["route"] = self._route_label()
+                    return res
                 if self._unavailable_reason is not None:
                     return response(ENGINE, "unavailable", error=self._unavailable_reason, started=started)
                 if browser_launch_died(str(exc)) and self._engage_failsafe(str(exc)):
-                    return self.ask(prompt, model=model, timeout_s=timeout_s)
+                    return self.ask(prompt, model=model, timeout_s=timeout_s,
+                                    delivery=delivery,
+                                    expected_tokens=expected_tokens)
                 return response(ENGINE, "error", error=self._launch_note(exc), started=started)
-        answer = (answer or "").strip()
-        if not answer:
-            return response(ENGINE, "error", error="Gemini web returned no answer (its page structure may have changed, or the session expired)", started=started)
-        status = "refused" if looks_like_refusal(answer) else "ok"
-        res = response(ENGINE, status, answer=answer, started=started)
-        res["route"] = self._route_label()
-        return res
 
     # -- login (supervised; CLI front door only) ----------------------------------
     def login(self, supplied_code=None, code_prompt=None):
@@ -895,6 +1406,8 @@ class GeminiBrowserEngine:
                 if session.signed_in():
                     return done(LOGIN_OK, "already signed in — the browser session is live")
             except Exception as exc:
+                if isinstance(exc, MarionetteUnavailable):
+                    return done("unavailable", f"Firefox/Marionette backend unreachable: {exc}")
                 if self._unavailable_reason is not None:
                     return done("unavailable", self._unavailable_reason)
                 if browser_launch_died(str(exc)) and self._engage_failsafe(str(exc)):

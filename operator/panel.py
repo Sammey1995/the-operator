@@ -1,11 +1,24 @@
 """The Operator — operator core: one front door to the switchboard's AIs.
 
-Tools (project decisions, Dec 1 2026): ask_gemini, ask_chatgpt,
-ask_perplexity, panel_status. There is deliberately NO panel_consult /
-consensus loop — Muse carries panel rounds manually, outside this program.
+Tools: ask_gemini, ask_chatgpt, ask_perplexity, panel_status,
+panel_consult, panel_judge, tokencrunch_compress, tokencrunch_verify.
+
+panel_consult's history, so the next reader does not have to excavate
+it: the Dec 1, 2026 design deliberately had NO panel_consult — a
+consult's membership lived only in the driving agent's head, and the
+program manufactured no agreement (Decision 4: no consensus loop).
+Samuel's Dec 13, 2026 direction changed the membership half of that,
+not the agreement half: the panel is now DEFINED here (the SEATS
+registry below — five seats by default, the two browser seats at
+Medium thinking), and panel_consult runs ONE mechanical round (same
+prompt to every selected seat, answers labeled by seat, no cross-talk,
+no consensus step, no judging). Anything beyond one round — and any
+judgment on the answers — still lives outside this program, exactly
+as Decision 4 requires.
 
 Front doors on this same core:
   * CLI:    python3 panel.py status | ask <engine> "prompt" [--json]
+            python3 panel.py consult "prompt" [--seat <id>]... [--json]
   * MCP:    python3 panel.py serve     (stdio, newline JSON-RPC)
 
 Debuggability: every run logs timestamped lines to stderr (with -v) and to a
@@ -26,7 +39,9 @@ _REPO = os.path.dirname(_HERE)
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
+from the_operator import ballots  # noqa: E402  (FIX-009 confirmation ballots)
 from the_operator import judge as judge_core  # noqa: E402
+from the_operator import seat_locks  # noqa: E402  (FIX-010 interlock)
 from the_operator.credentials import CredentialsError, load_credentials  # noqa: E402
 from the_operator.switchboard.chatgpt_engine import ChatGPTEngine  # noqa: E402
 from the_operator.switchboard.gemini_browser_engine import GeminiBrowserEngine  # noqa: E402
@@ -36,6 +51,76 @@ from the_operator.switchboard.tokencrunch_engine import TokenCrunchEngine  # noq
 
 VERSION = "1.1.0"
 ENGINES = ("gemini", "chatgpt", "perplexity")
+
+# -- Panel seats (Samuel, Dec 13, 2026) --------------------------------------
+#
+# A "seat" is one panel voice: an engine, the route it speaks on, and
+# the model it speaks with. Until Dec 13, 2026 the program had engines
+# but no seat list, so a consult's membership existed only in the
+# driving agent's head — and "the panel" silently meant whatever that
+# run remembered to ask. (The banana-counter consult that evening made
+# the failure concrete: four seats were running before Samuel asked
+# why the fifth — Gemini on its API route — was not simply a member.)
+# Samuel's direction: the panel is FIVE seats by default, on every
+# install — Gemini three ways (Hydrogen and Neon, the web UI's two
+# picker families, plus the API route as a voice of its own), ChatGPT,
+# and Perplexity.
+#
+# A seat is pinned to its route on purpose. ask_gemini()'s routing
+# (GeminiUseAPI / GeminiRoute in credentials.conf, fallbacks included)
+# decides what the single combined "gemini" ask does — but a Hydrogen
+# seat that quietly fell back to the API on an auth failure would be
+# the API seat wearing a name tag, and the consult would report five
+# voices while only four spoke. So a seat ask calls its own route's
+# engine directly and reports that route's outcome, honestly,
+# including its failures. The combined ask keeps its routing rules;
+# the two mechanisms answer different questions.
+#
+# Thinking defaults: Neon and Hydrogen run at MEDIUM unless a run says
+# otherwise (Samuel, Dec 13, 2026). The default lives here, in the
+# seat definition; a per-run override (panel_consult's models map, the
+# CLI's --model seat=model, a config's standing "panel" section) is
+# resolved at ask time and never written back — an explicit HIGH for
+# one consult (the banana consult's Neon judge) must not become the
+# next consult's default by osmosis.
+SEATS = {
+    "gemini-hydrogen": {
+        "label": "Gemini Hydrogen",
+        "engine": "gemini",
+        "route": "browser",
+        "model": "hydrogen-medium",
+    },
+    "gemini-neon": {
+        "label": "Gemini Neon",
+        "engine": "gemini",
+        "route": "browser",
+        "model": "neon-medium",
+    },
+    "gemini-api": {
+        "label": "Gemini API",
+        "engine": "gemini",
+        "route": "api",
+        # None = the API engine's configured model (the gemini
+        # config's "model", else the connector's own default): the
+        # API seat has no picker, so there is no thinking level to pin.
+        "model": None,
+    },
+    "chatgpt": {
+        "label": "ChatGPT",
+        "engine": "chatgpt",
+        "route": None,
+        "model": None,
+    },
+    "perplexity": {
+        "label": "Perplexity",
+        "engine": "perplexity",
+        "route": None,
+        "model": None,
+    },
+}
+
+# The default panel, in the order the seats are asked and reported.
+DEFAULT_SEATS = ("gemini-hydrogen", "gemini-neon", "gemini-api", "chatgpt", "perplexity")
 
 _log_lock = threading.Lock()
 _verbose = os.environ.get("PANEL_VERBOSE", "") not in ("", "0")
@@ -192,6 +277,17 @@ DEFAULT_CONFIG = {
             "headless": False,
             "env": {"DISPLAY": ":99"},
             "login_timeout_s": 120,
+            # Browser backend (Samuel, Dec 14, 2026): "playwright" —
+            # the default, and the behavior every install has today —
+            # drives Chromium through Playwright (gemini_web.py).
+            # "marionette" drives Firefox over the Marionette
+            # protocol instead (gemini_marionette.py), for an install
+            # where a Firefox route is running (the 'marionette'
+            # host/port below name its endpoint). Per-install choice
+            # only: this default stays "playwright" until Samuel
+            # designates a default change.
+            "backend": "playwright",
+            "marionette": {"host": "127.0.0.1", "port": 2828},
             # Guarded break-glass re-login fallback (Dec 11, 2026):
             # opt-in per install, OFF unless a config sets it true.
             # When on, a status probe that confirms the Gemini seat
@@ -219,6 +315,29 @@ DEFAULT_CONFIG = {
         "cwd": "{HOME}/perplexity-web-mcp",
         "env": {"DISPLAY": ":99"},
         "login_timeout_s": 25,
+        # Browser backend (Samuel, Dec 14, 2026): "mcp" — the default,
+        # and the behavior every install has today — drives the patched
+        # perplexity-web-mcp server (Chromium). "marionette" drives
+        # Firefox over the Marionette protocol instead
+        # (switchboard/perplexity_marionette.py), for an install where
+        # a Firefox route is running (host/port below name its
+        # Marionette endpoint). Per-install choice only: this default
+        # stays "mcp" until Samuel designates a default change.
+        "backend": "mcp",
+        "marionette": {"host": "127.0.0.1", "port": 2828},
+    },
+    "panel": {
+        # Standing panel definition for this install (Samuel, Dec 13,
+        # 2026). "seats": the seat ids a consult with no explicit
+        # selection runs — None (the normal case, and the default
+        # here) means the built-in DEFAULT_SEATS: all five. "models":
+        # standing per-seat model overrides for this install, e.g.
+        # {"gemini-neon": "neon-high"}; a per-run override still wins
+        # over a standing one. Most installs never write this section
+        # at all — it exists so a standing variation is config, not a
+        # code edit — and omitting it changes nothing.
+        "seats": None,
+        "models": {},
     },
 }
 
@@ -259,6 +378,72 @@ class Panel:
         self._engines = {}
         self._credentials = None
         self._credentials_error = None
+        # FIX-010: seat locks this Panel currently holds
+        # (lock key -> SeatLock). The registry exists so layered
+        # calls (panel_consult -> ask_seat -> ask_chatgpt) share ONE
+        # acquisition per resource instead of re-acquiring — flock
+        # on a second descriptor would refuse even its own process,
+        # so re-acquisition must be detected, not attempted.
+        self._held_locks = {}
+
+    # -- Seat interlock (FIX-010, Dec 15, 2026) -------------------------
+    #
+    # The lock unit is the shared RESOURCE, not the seat name: the
+    # Hydrogen and Neon seats are two model selections on ONE
+    # browser profile, and locking them separately would let two
+    # asks drive that profile concurrently — the exact corruption
+    # the interlock exists to prevent. Lock keys: "gemini-browser"
+    # (both browser seats), "gemini-api", "chatgpt", "perplexity".
+    # Contention is reported as an explicit seat_busy result with
+    # the holder's metadata, counted separately from answer
+    # failures — a seat that never got asked has not failed to
+    # answer. See operator/seat_locks.py for the lock mechanics.
+
+    def _lock_base_dir(self):
+        return os.path.dirname(os.path.abspath(_liveness_path()))
+
+    @staticmethod
+    def _seat_lock_key(seat):
+        spec = SEATS.get(seat) or {}
+        if spec.get("engine") == "gemini":
+            return "gemini-browser" if spec.get("route") == "browser" else "gemini-api"
+        return spec.get("engine") or seat
+
+    def _acquire_lock_key(self, key, consult_id=None):
+        """Acquire one lock key unless this Panel already holds it.
+        Returns (acquired_by_me, busy_holder): (False, None) means
+        already held by this Panel (proceed — the outer layer owns
+        the lock); (False, holder) means another driver holds it."""
+        if key in self._held_locks:
+            return False, None
+        lock = seat_locks.SeatLock(self._lock_base_dir(), key, consult_id=consult_id)
+        if not lock.acquire():
+            return False, seat_locks._read_holder(lock.lock_path)
+        self._held_locks[key] = lock
+        return True, None
+
+    def _release_lock_key(self, key):
+        lock = self._held_locks.pop(key, None)
+        if lock is not None:
+            lock.release()
+
+    def _seat_busy_result(self, seat, holder):
+        """The explicit contention result: status seat_busy, the
+        FIX-010 failure taxonomy value, and the holder's metadata —
+        recorded as contention, never as an answer failure."""
+        spec = SEATS.get(seat) or {}
+        return {
+            "seat": seat,
+            "label": spec.get("label"),
+            "engine": spec.get("engine"),
+            "status": "seat_busy",
+            "failure": "seat_busy",
+            "answer": None,
+            "error": f"seat is in use by another driver (holder: {holder or 'unknown'})",
+            "holder": holder or {},
+            "elapsed_s": 0.0,
+            "model": spec.get("model"),
+        }
 
     def _engine(self, name):
         # Engines are built lazily, on first use: constructing one can
@@ -778,6 +963,30 @@ class Panel:
         return res
 
     def ask_gemini(self, prompt, model=None, timeout_s=300):
+        """The combined Gemini ask, under the FIX-010 interlock: the
+        combined verb can travel either route, so it holds BOTH
+        Gemini resource locks (browser profile + API seat), acquired
+        in fixed order, for the whole ask. The routing logic itself
+        is unchanged (see _ask_gemini_unlocked)."""
+        acquired_keys = []
+        for key in ("gemini-api", "gemini-browser"):
+            acquired, holder = self._acquire_lock_key(key)
+            if holder is not None:
+                for taken in acquired_keys:
+                    self._release_lock_key(taken)
+                return {"engine": "gemini", "status": "seat_busy", "failure": "seat_busy",
+                        "answer": None,
+                        "error": f"a Gemini route is in use by another driver (holder: {holder})",
+                        "holder": holder, "elapsed_s": 0.0}
+            if acquired:
+                acquired_keys.append(key)
+        try:
+            return self._ask_gemini_unlocked(prompt, model=model, timeout_s=timeout_s)
+        finally:
+            for key in acquired_keys:
+                self._release_lock_key(key)
+
+    def _ask_gemini_unlocked(self, prompt, model=None, timeout_s=300):
         if self._disabled("gemini"):
             return {"engine": "gemini", "status": "unavailable", "answer": None, "error": "disabled in config", "elapsed_s": 0.0}
         if not self._gemini_use_api():
@@ -840,16 +1049,264 @@ class Panel:
     def ask_chatgpt(self, prompt, new_chat=False, timeout_s=300):
         if self._disabled("chatgpt"):
             return {"engine": "chatgpt", "status": "unavailable", "answer": None, "error": "disabled in config", "elapsed_s": 0.0}
-        res = self._engine("chatgpt").ask(prompt, new_chat=new_chat, timeout_s=timeout_s)
+        # FIX-010: the direct ask verbs take the seat lock too (the
+        # judge's ChatGPT ask comes through here) — unless an outer
+        # layer (ask_seat / panel_consult) already holds it.
+        acquired, holder = self._acquire_lock_key("chatgpt")
+        if holder is not None:
+            return {"engine": "chatgpt", "status": "seat_busy", "failure": "seat_busy",
+                    "answer": None, "error": f"seat is in use by another driver (holder: {holder})",
+                    "holder": holder, "elapsed_s": 0.0}
+        try:
+            res = self._engine("chatgpt").ask(prompt, new_chat=new_chat, timeout_s=timeout_s)
+        finally:
+            if acquired:
+                self._release_lock_key("chatgpt")
         log(f"ask chatgpt -> {res['status']} ({res['elapsed_s']}s)")
         return res
 
     def ask_perplexity(self, prompt, thread=None, advanced=False, timeout_s=300):
         if self._disabled("perplexity"):
             return {"engine": "perplexity", "status": "unavailable", "answer": None, "error": "disabled in config", "elapsed_s": 0.0}
-        res = self._engine("perplexity").ask(prompt, thread=thread, advanced=advanced, timeout_s=timeout_s)
+        acquired, holder = self._acquire_lock_key("perplexity")
+        if holder is not None:
+            return {"engine": "perplexity", "status": "seat_busy", "failure": "seat_busy",
+                    "answer": None, "error": f"seat is in use by another driver (holder: {holder})",
+                    "holder": holder, "elapsed_s": 0.0}
+        try:
+            res = self._engine("perplexity").ask(prompt, thread=thread, advanced=advanced, timeout_s=timeout_s)
+        finally:
+            if acquired:
+                self._release_lock_key("perplexity")
         log(f"ask perplexity -> {res['status']} ({res['elapsed_s']}s)")
         return res
+
+    # -- Panel seats + consult (Samuel, Dec 13, 2026) -------------------------
+
+    def _panel_config(self):
+        cfg = self.config.get("panel")
+        return cfg if isinstance(cfg, dict) else {}
+
+    def default_seats(self):
+        """The seat list a consult with no explicit selection runs:
+        this install's standing "panel" config when it names one, else
+        the built-in five (DEFAULT_SEATS). An unknown id in the config
+        is dropped with a log line, never allowed to kill the consult
+        before it asks anyone — a typo'd standing list should shrink
+        the panel visibly (the result names the seats it ran), not
+        silence it entirely."""
+        standing = self._panel_config().get("seats")
+        if isinstance(standing, (list, tuple)) and standing:
+            chosen = []
+            for seat in standing:
+                if seat in SEATS:
+                    chosen.append(seat)
+                else:
+                    log(f"panel config: unknown seat {seat!r} in the standing seat list; ignoring it")
+            if chosen:
+                return chosen
+            log("panel config: the standing seat list names no known seat; using the built-in default panel")
+        return list(DEFAULT_SEATS)
+
+    def _seat_model(self, seat, override=None):
+        """Resolve the model one seat speaks with, in precedence
+        order: the per-run override, this install's standing
+        "panel.models" entry, the seat definition's default. Nothing
+        here writes back — resolution is per ask, so an override
+        (per-run or standing) can never leak into the built-in
+        default the next consult starts from."""
+        if override is not None:
+            return override
+        standing = self._panel_config().get("models")
+        if isinstance(standing, dict) and seat in standing:
+            return standing[seat]
+        return SEATS[seat]["model"]
+
+    def ask_seat(self, seat, prompt, model=None, timeout_s=300, consult_id=None):
+        """Ask ONE panel seat and return its result, tagged with
+        'seat', 'label', and the effective 'model'.
+
+        The seat's route is pinned (see the SEATS note): a browser
+        seat calls the browser engine directly and an API seat the
+        API engine directly, whatever credentials.conf's routing
+        says — those settings govern the combined ask_gemini, not
+        the seats. A seat that cannot speak (engine disabled, route
+        down, sign-in missing) returns that outcome as its result;
+        a consult is a record of who said what, and a seat's failure
+        is part of the record, never a reason to drop the seat or
+        fabricate its answer.
+
+        FIX-010: the ask runs under the seat's resource lock, held
+        for the whole ask including the engine's teardown; when
+        another driver holds it, the result is an explicit
+        seat_busy (see _seat_busy_result), not an ask attempt."""
+        spec = SEATS.get(seat)
+        if spec is None:
+            return self._ask_seat_unlocked(seat, prompt, model=model, timeout_s=timeout_s)
+        key = self._seat_lock_key(seat)
+        acquired, holder = self._acquire_lock_key(key, consult_id=consult_id)
+        if holder is not None:
+            log(f"ask seat {seat} -> seat_busy (lock {key} held by {holder})")
+            return self._seat_busy_result(seat, holder)
+        try:
+            return self._ask_seat_unlocked(seat, prompt, model=model, timeout_s=timeout_s)
+        finally:
+            if acquired:
+                self._release_lock_key(key)
+
+    def _ask_seat_unlocked(self, seat, prompt, model=None, timeout_s=300):
+        """ask_seat's body, for callers that already hold the seat's
+        lock (panel_consult's up-front acquisition, ask_seat's own
+        wrapper). Never call this without the lock held — the
+        interlock is the only thing standing between two drivers
+        and one browser profile."""
+        spec = SEATS.get(seat)
+        if spec is None:
+            return {
+                "seat": seat, "label": None, "engine": None, "status": "error",
+                "answer": None,
+                "error": f"unknown panel seat: {seat!r} (known seats: {', '.join(SEATS)})",
+                "elapsed_s": 0.0, "model": model,
+            }
+        engine = spec["engine"]
+        effective_model = self._seat_model(seat, model)
+        if self._disabled(engine):
+            res = {"engine": engine, "status": "unavailable", "answer": None,
+                   "error": "disabled in config", "elapsed_s": 0.0}
+        elif engine == "gemini" and spec["route"] == "browser":
+            res = self._ask_gemini_browser(prompt, model=effective_model, timeout_s=timeout_s)
+        elif engine == "gemini":  # the API seat
+            res = self._api_engine().ask(prompt, model=effective_model, timeout_s=timeout_s)
+            res.setdefault("route", "api")
+        elif engine == "chatgpt":
+            # FIX-002, layer 1: a consult ask ALWAYS starts a fresh
+            # ChatGPT chat. Rounds are self-contained prompts (the
+            # FIX-009 ballots quote round 1 verbatim precisely
+            # because a seat's memory of it cannot be assumed), so
+            # continuing whatever conversation the browser happens to
+            # have open only contaminates the answer with an
+            # unrelated thread's context — the original defect. The
+            # fresh-chat rule lives HERE, at consult start: direct
+            # ask_chatgpt calls keep their caller's choice (the
+            # judge already passes new_chat=True for its own ask).
+            res = self.ask_chatgpt(prompt, new_chat=True, timeout_s=timeout_s)
+        else:  # perplexity
+            res = self.ask_perplexity(prompt, timeout_s=timeout_s)
+        res = dict(res)
+        res["seat"] = seat
+        res["label"] = spec["label"]
+        res["model"] = effective_model
+        # FIX-010 taxonomy: a refusal is recorded as seat_refusal
+        # when the engine did not already classify the outcome more
+        # specifically (seat_ui_stub / seat_error_boilerplate are
+        # set by the Gemini engine's answer guards).
+        if res.get("status") == "refused" and not res.get("failure"):
+            res["failure"] = "seat_refusal"
+        log(f"ask seat {seat} -> {res['status']} (route={res.get('route')}, model={effective_model}, {res['elapsed_s']}s)")
+        return res
+
+    def panel_consult(self, prompt, seats=None, models=None, timeout_s=300):
+        """One round with the panel: the same prompt to every selected
+        seat, each answer labeled by seat. NO cross-talk and NO
+        consensus step — the seats never see each other, nothing is
+        tallied, and panel_judge is never invoked from here (Decision
+        4 stands; Dec 13, 2026 changed only where the membership is
+        defined). Rounds beyond this one remain the driver's work.
+
+        seats=None runs default_seats() — the five, unless this
+        install's config carries a standing list. models is a per-run
+        {seat: model} override map, applied to this call only.
+        Seats run sequentially, not in parallel: the two browser seats
+        share one web session and its mode picker, so concurrent asks
+        would fight over which model the page is set to — and a
+        consult's record should show each seat speaking in turn, in
+        the panel's defined order, anyway.
+
+        Returns {question, seats, answers, rounds, elapsed_s}:
+        'answers' maps each seat to its full ask result; 'rounds'
+        carries the same answers in the operator/judge.py panel-record
+        shape (one round, verdict None — nobody has judged anything),
+        so a finished consult feeds panel_judge unchanged."""
+        started = time.time()
+        chosen = list(seats) if seats else self.default_seats()
+        models = models or {}
+        # FIX-010: acquire ALL the consult's seat locks up front, in
+        # a fixed (sorted lock-key) order, before asking anyone — a
+        # consult that grabs seats one at a time can deadlock
+        # against another consult doing the same in a different
+        # order, and a consult that runs partially locked corrupts
+        # the unlocked seats. A contended lock key marks every seat
+        # on that resource seat_busy without asking it; the rest of
+        # the panel still speaks. Locks this Panel already holds
+        # (an outer caller's) are left to that caller.
+        consult_id = f"consult-{int(started)}-{os.getpid()}"
+        keys_in_order = sorted({self._seat_lock_key(s) for s in chosen})
+        acquired_keys = []
+        busy_by_key = {}
+        for key in keys_in_order:
+            acquired, holder = self._acquire_lock_key(key, consult_id=consult_id)
+            if holder is not None:
+                busy_by_key[key] = holder
+            elif acquired:
+                acquired_keys.append(key)
+        answers = {}
+        try:
+            for seat in chosen:
+                key = self._seat_lock_key(seat)
+                if key in busy_by_key:
+                    answers[seat] = self._seat_busy_result(seat, busy_by_key[key])
+                else:
+                    answers[seat] = self.ask_seat(
+                        seat, prompt, model=models.get(seat),
+                        timeout_s=timeout_s, consult_id=consult_id)
+        finally:
+            for key in acquired_keys:
+                self._release_lock_key(key)
+        round_answers = {
+            # FIX-011 accounting: an engine may carry a distinct
+            # PANEL status for the round record (a Hydrogen UI stub
+            # is a seat_ui_stub failure in the full result, but the
+            # round record must say no_answer — the seat produced no
+            # answer, and a judge reading "error" would tally it as
+            # an operational failure instead). Engines that do not
+            # set panel_status record their plain status, unchanged.
+            seat: {"answer": res.get("answer"),
+                   "status": res.get("panel_status", res.get("status")),
+                   "verdict": None}
+            for seat, res in answers.items()
+        }
+        log(f"panel_consult: {len(chosen)} seat(s) asked ({', '.join(chosen)}) in {round(time.time() - started, 2)}s")
+        return {
+            "question": prompt,
+            "seats": chosen,
+            "answers": answers,
+            "rounds": [{"round": 0, "answers": round_answers}],
+            "elapsed_s": round(time.time() - started, 2),
+        }
+
+    # -- FIX-009 confirmation ballots (Dec 15, 2026) --------------------
+    #
+    # Thin Panel wrappers over operator/ballots.py, the driver's kit
+    # for round-2 confirmations: the ballot quotes the seat's OWN
+    # round-1 positions verbatim (hash-recorded, so the quote is
+    # provable), and the check diffs the reply into the delta table
+    # with UNEXPLAINED_CONTRADICTION flags and the bounded
+    # adjudication (one targeted re-ask, then round 1 stands). The
+    # machinery lives in ballots.py; these wrappers exist so a
+    # driver working through the Panel never hand-rolls a ballot —
+    # a hand-rolled paraphrase is the original defect.
+
+    def build_confirmation_ballot(self, seat, positions, question=""):
+        """The round-2 confirmation ballot for `seat` over its
+        round-1 `positions` ([{item_id, verdict, quote}])."""
+        return ballots.build_ballot(seat, positions, question=question)
+
+    def check_confirmation_ballot(self, seat, positions, answer, reask_used=False):
+        """Diff `seat`'s ballot reply against its round-1 positions.
+        Returns {"diff": <delta table>, "adjudication": <bounded
+        verdict>} — the pair the consult record keeps."""
+        diff = ballots.diff_ballot(seat, positions, answer)
+        return {"diff": diff, "adjudication": ballots.adjudicate(diff, reask_used=reask_used)}
 
     def close(self):
         # Best-effort by design: one engine's broken close (a dead
@@ -917,6 +1374,20 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
     {
+        "name": "panel_consult",
+        "description": "One round with the panel (Samuel, Dec 13, 2026): the same prompt goes to every selected seat and each answer comes back labeled by seat — no cross-talk, no consensus step, and panel_judge is never invoked from here (judging stays a separate, explicit call). 'seats' omitted = the default panel, ALL FIVE seats: gemini-hydrogen and gemini-neon (the Gemini web UI's two picker families, browser route, MEDIUM thinking by default), gemini-api (Gemini on its API route, a seat of its own — not a fallback), chatgpt, and perplexity. Each seat is pinned to its route: credentials.conf's GeminiUseAPI/GeminiRoute govern the combined ask_gemini only, never the seats. 'models' optionally overrides one seat's model for THIS call only (e.g. {\"gemini-neon\": \"neon-high\"}); seat defaults are never written back. A seat that cannot speak returns its failure as its answer entry — the seat is never dropped and its answer never fabricated. Returns {question, seats, answers: {seat: the common response object plus seat/label/model}, rounds: [the same answers in the panel-record shape panel_judge consumes], elapsed_s}.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The question or instruction put to every seat"},
+                "seats": {"type": "array", "items": {"type": "string"}, "description": "Seat ids to ask (known: gemini-hydrogen, gemini-neon, gemini-api, chatgpt, perplexity). Omit for the default panel: all five."},
+                "models": {"type": "object", "description": "Optional per-run model overrides keyed by seat id, e.g. {\"gemini-neon\": \"neon-high\"}. Applied to this call only."},
+                "timeout_s": {"type": "integer", "default": 300},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
         "name": "panel_judge",
         "description": "Option A (Samuel, Dec 11, 2026): ask ONE AI seat for a single ADVISORY ruling on a FINISHED panel — end-of-run judging, one ask, no rounds, no cross-talk; this is not panel_consult and runs no consensus loop. Inputs: 'question' and 'rounds' (the panel record's rounds: [{round, answers: {seat: {answer, status, verdict}}}]). The judge rules BLIND to Muse's vote (votes are never taken as input). The standing judge is Gemini via its API route, pinned inside run_judge (ask_gemini's route modes do not apply); 'seat' may name chatgpt instead; perplexity is excluded from judge candidacy in code. Returns the verdict object {schema, judge: {seat, route, model, role, binding, contestant}, run_id, round_judged, status: ok|no_ruling|judge_unavailable, agreement (true|false|null — null whenever there is no ruling, never guessed), conclusion, support, strongest_counterargument, favored_own_answer, verdict_line, raw_answer_sha256, elapsed_s} plus 'label' and 'display', the labeled rendering ('ADVISORY — judged by gemini (a contestant): ...'). 'binding' defaults to false; a seat verdict is a contestant's vote and is never the operator's.",
         "inputSchema": {
@@ -970,6 +1441,8 @@ def _dispatch(panel, name, args):
         return panel.ask_perplexity(args.get("prompt", ""), thread=args.get("thread"), advanced=bool(args.get("advanced", False)), timeout_s=int(args.get("timeout_s", 300)))
     if name == "panel_status":
         return panel.panel_status()
+    if name == "panel_consult":
+        return panel.panel_consult(args.get("prompt", ""), seats=args.get("seats"), models=args.get("models"), timeout_s=int(args.get("timeout_s", 300)))
     if name == "panel_judge":
         return panel.panel_judge(args.get("question", ""), args.get("rounds") or [], seat=args.get("seat"), binding=args.get("binding"), timeout_s=int(args.get("timeout_s", 300)))
     if name == "tokencrunch_compress":
@@ -988,57 +1461,140 @@ def serve(panel):
             sys.stdout.write(json.dumps(obj) + "\n")
             sys.stdout.flush()
 
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            msg = json.loads(raw)
-        except ValueError:
-            continue
-        method = msg.get("method")
-        mid = msg.get("id")
-        if method == "initialize":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "the-operator", "version": VERSION},
-            }})
-        elif method in ("notifications/initialized", "notifications/cancelled"):
-            continue
-        elif method == "ping":
-            send({"jsonrpc": "2.0", "id": mid, "result": {}})
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
-        elif method == "tools/call":
-            params = msg.get("params") or {}
-            name = params.get("name")
-            args = params.get("arguments") or {}
+    # FIX-035 (Dec 15, 2026): the loop sits in a try/finally so
+    # panel.close() runs on EVERY way out of serving. It used to sit
+    # after the loop, reached only on clean stdin EOF — any exception
+    # escaping the loop (the non-object AttributeError fixed below, or
+    # any future one) skipped the close entirely and orphaned the
+    # engines and their worker processes mid-ask while the serve
+    # process died. Panel.close() is best-effort per engine and never
+    # raises, and on the normal EOF path it is still called exactly
+    # once — the finally only ADDS the close on paths that used to
+    # skip it, with zero wire-protocol impact.
+    try:
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            # FIX-035 door check: a frame that parses but is not an
+            # object ([1,2], 42, null, ...) has no method and no id —
+            # nothing dispatchable and nothing addressable — so it is
+            # a parse-class failure and takes this loop's parse-failure
+            # path: silent on the wire, one line in the panel log.
+            # Without it, msg.get("method") below raised
+            # AttributeError out of the loop and killed the MCP server
+            # process (all eight tools, every in-flight call) on one
+            # wrong-shaped line. The log line uses the combined pass's
+            # unified bad-frame format; the RAW line is sliced before
+            # escaping (ascii()), never str()/repr() of the parsed
+            # value, so a huge frame cannot materialize a full repr
+            # and control characters cannot forge log lines. log()
+            # never writes stdout, so logging cannot corrupt the
+            # protocol this loop exists to serve.
+            if not isinstance(msg, dict):
+                log(f"MCP serve: dropped non-object frame "
+                    f"(type={type(msg).__name__}, "
+                    f"bytes={len(raw.encode('utf-8', 'replace'))}, "
+                    f"preview={ascii(raw[:160])})")
+                continue
+            method = msg.get("method")
+            mid = msg.get("id")
+            # A non-string method on an addressable frame is an
+            # Invalid Request (-32600), answered — not dropped: the
+            # frame carries an id a client is waiting on, and silently
+            # dropping an addressable frame would strand that client
+            # for its full timeout. (The shape is also a latent
+            # TypeError: method dispatch must never be asked to hash
+            # or compare an unhashable method value.) A non-string
+            # method WITHOUT an id is a notification-shaped frame —
+            # nothing is waiting — so it takes the log-and-drop path.
+            # A MISSING method (None) is neither: it keeps its
+            # long-standing fall-through to the -32601 branch below.
+            if method is not None and not isinstance(method, str):
+                if mid is not None:
+                    send({"jsonrpc": "2.0", "id": mid, "error": {
+                        "code": -32600,
+                        "message": "Invalid Request: method must be a string"}})
+                else:
+                    log(f"MCP serve: dropped frame with non-string method "
+                        f"(type={type(method).__name__}, "
+                        f"bytes={len(raw.encode('utf-8', 'replace'))}, "
+                        f"preview={ascii(raw[:160])})")
+                continue
+            # The params rule (FIX-035, as corrected by the Neon High
+            # review): ONE check before branch dispatch, so every
+            # branch inherits it. Absent/null params are valid (a
+            # method that takes no required params) and become {}.
+            # A present, non-dict params is -32602 ("params must be
+            # an object") on an addressable frame — answered, never
+            # silently dropped, for the same stranding reason as the
+            # method guard. The earlier design COERCED such params to
+            # {} — that silently let a garbage initialize SUCCEED with
+            # defaults and made tools/call fail with a misleading
+            # "missing tool name"; coercion is overturned, do not
+            # reintroduce it. Before this check, a truthy non-dict
+            # params ([1,2], "x", 42) raised AttributeError at the
+            # branches' params.get and killed the loop — the guard
+            # existed one level down (inside run()) but started too
+            # late; this check is where it belongs.
+            params = msg.get("params")
+            if params is not None and not isinstance(params, dict):
+                if mid is not None:
+                    send({"jsonrpc": "2.0", "id": mid, "error": {
+                        "code": -32602, "message": "params must be an object"}})
+                else:
+                    log(f"MCP serve: dropped notification with non-object params "
+                        f"(type={type(params).__name__}, "
+                        f"bytes={len(raw.encode('utf-8', 'replace'))}, "
+                        f"preview={ascii(raw[:160])})")
+                continue
+            if params is None:
+                params = {}
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "the-operator", "version": VERSION},
+                }})
+            elif method in ("notifications/initialized", "notifications/cancelled"):
+                continue
+            elif method == "ping":
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            elif method == "tools/list":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+            elif method == "tools/call":
+                name = params.get("name")
+                args = params.get("arguments") or {}
 
-            def run(mid=mid, name=name, args=args):
-                try:
-                    result = _dispatch(panel, name, args)
-                    is_error = isinstance(result, dict) and result.get("status") not in (None, "ok")
-                    send({"jsonrpc": "2.0", "id": mid, "result": {
-                        "content": [{"type": "text", "text": json.dumps(result, indent=1)}],
-                        "isError": bool(is_error),
-                    }})
-                except KeyError as exc:
-                    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": str(exc)}})
-                except Exception as exc:
-                    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}})
+                def run(mid=mid, name=name, args=args):
+                    try:
+                        result = _dispatch(panel, name, args)
+                        is_error = isinstance(result, dict) and result.get("status") not in (None, "ok")
+                        send({"jsonrpc": "2.0", "id": mid, "result": {
+                            "content": [{"type": "text", "text": json.dumps(result, indent=1)}],
+                            "isError": bool(is_error),
+                        }})
+                    except KeyError as exc:
+                        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": str(exc)}})
+                    except Exception as exc:
+                        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}})
 
-            # Each call runs on its own thread: an ask can take
-            # minutes, and handling it inline would freeze the stdio
-            # loop behind it — the host's pings and any further
-            # requests would go unanswered until the slowest engine
-            # finished. send() is lock-guarded because these threads
-            # all share the one stdout stream.
-            threading.Thread(target=run, daemon=True).start()
-        elif mid is not None:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})
-    panel.close()
-    log("MCP serve exiting (stdin closed)")
+                # Each call runs on its own thread: an ask can take
+                # minutes, and handling it inline would freeze the stdio
+                # loop behind it — the host's pings and any further
+                # requests would go unanswered until the slowest engine
+                # finished. send() is lock-guarded because these threads
+                # all share the one stdout stream.
+                threading.Thread(target=run, daemon=True).start()
+            elif mid is not None:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})
+    finally:
+        panel.close()
+        log("MCP serve exiting (stdin closed)")
 
 
 # --------------------------------------------------------------------------
@@ -1068,6 +1624,23 @@ def _print_result(res, as_json):
         print(f"error: {res['error']}", file=sys.stderr)
 
 
+def _print_consult(res):
+    """Render a panel_consult result for the CLI: one block per seat,
+    in the panel's order, each headed by the seat's label and id so a
+    pasted consult record always shows which voice said what (and a
+    seat that failed shows its failure under its own name, not a gap
+    where its answer should be)."""
+    for seat in res["seats"]:
+        ans = res["answers"][seat]
+        label = ans.get("label") or seat
+        print(f"=== {label} ({seat}) — status={ans['status']} elapsed={ans['elapsed_s']}s ===")
+        if ans.get("answer"):
+            print(ans["answer"])
+        if ans.get("error"):
+            print(f"error: {ans['error']}", file=sys.stderr)
+        print()
+
+
 def main(argv=None):
     global _verbose
     parser = argparse.ArgumentParser(prog="panel", description="The Operator — one driver over many AIs and tools: the operator drives, the switchboard holds the AIs (Gemini, ChatGPT, Perplexity, and more to come).")
@@ -1093,6 +1666,12 @@ def main(argv=None):
     judge_p.add_argument("--binding", action="store_true", help="mark the ruling binding (Option B policy; default advisory)")
     judge_p.add_argument("--timeout", type=int, default=300)
     judge_p.add_argument("--json", action="store_true")
+    consult_p = sub.add_parser("consult", help="one round with the panel: the same prompt to every selected seat, answers labeled by seat (default: all five seats; no cross-talk, no consensus step)")
+    consult_p.add_argument("prompt")
+    consult_p.add_argument("--seat", action="append", dest="seats", default=None, help="seat id to ask (repeatable): gemini-hydrogen, gemini-neon, gemini-api, chatgpt, perplexity. Omit for the default panel.")
+    consult_p.add_argument("--model", action="append", dest="models", default=None, metavar="SEAT=MODEL", help="per-run model override for one seat, e.g. --model gemini-neon=neon-high (repeatable); the seat's default is unchanged")
+    consult_p.add_argument("--timeout", type=int, default=300)
+    consult_p.add_argument("--json", action="store_true")
     compress_p = sub.add_parser("compress", help="TokenCrunch: losslessly restructure one JSON file (or stdin) and print the compressed text; the verdict record goes to stderr, or to stdout with --json")
     compress_p.add_argument("file", nargs="?", default="-", help="input file, or - / omitted for stdin")
     compress_p.add_argument("--mode", choices=("toon", "headroom", "pipeline"), default="toon")
@@ -1111,6 +1690,31 @@ def main(argv=None):
         return 2
     panel = Panel()
     try:
+        if args.cmd == "consult":
+            # --model takes SEAT=MODEL pairs; a pair without '=' is a
+            # usage error (2), like a malformed judge record — no seat
+            # was ever asked, so nothing operational has failed.
+            models = {}
+            for pair in args.models or []:
+                seat, sep, model = pair.partition("=")
+                if not sep or not seat or not model:
+                    print(f"error: --model expects SEAT=MODEL, got {pair!r}", file=sys.stderr)
+                    return 2
+                models[seat] = model
+            res = panel.panel_consult(
+                args.prompt, seats=args.seats, models=models, timeout_s=args.timeout
+            )
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                _print_consult(res)
+            # Exit-code convention, matching the ask verbs: 0 only
+            # when every seat actually spoke (ok or the model's own
+            # refusal) — a script can tell "the panel answered" from
+            # "a seat is missing" without parsing the output.
+            return 0 if all(
+                res["answers"][seat]["status"] in ("ok", "refused") for seat in res["seats"]
+            ) else 1
         if args.cmd == "judge":
             # The record is a file the operator assembled (the join
             # point of votes and answers); the judge sees it only

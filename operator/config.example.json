@@ -5,6 +5,11 @@
   "binding": false,
   "seat": "gemini"
  },
+ "panel": {
+  "_comment": "OPTIONAL — the panel's standing definition for panel_consult (Samuel, Dec 13, 2026). 'seats': the seat ids a consult with no explicit selection runs; null (or omitting this section entirely) = the built-in default panel, ALL FIVE seats: gemini-hydrogen, gemini-neon, gemini-api, chatgpt, perplexity. 'models': standing per-seat model overrides for this install, e.g. {\"gemini-neon\": \"neon-high\"}; the built-in defaults are hydrogen-medium and neon-medium (Medium thinking), and a per-run override (--model / the models argument) still wins over a standing one. Most installs omit this section — it exists so a standing variation is config, not a code edit.",
+  "models": {},
+  "seats": null
+ },
  "chatgpt": {
   "cdp_url": "http://127.0.0.1:9222",
   "command": [
@@ -16,11 +21,17 @@
  },
  "gemini": {
   "browser": {
+   "_comment": "Browser backend: 'backend' is 'playwright' (the default — Chromium via Playwright, as always) or 'marionette' (Firefox over the Marionette protocol, via the 'marionette' host/port endpoint). Per-install choice; omitting 'backend' changes nothing.",
+   "backend": "playwright",
    "env": {
     "DISPLAY": ":99"
    },
    "headless": false,
    "login_timeout_s": 120,
+   "marionette": {
+    "host": "127.0.0.1",
+    "port": 2828
+   },
    "model": "auto",
    "profile_dir": "{HOME}/.config/the-operator/gemini-profile",
    "relogin_fallback": false
@@ -30,6 +41,8 @@
   "script": "{HOME}/custom-connectors/custom.gemini/bin/gemini.py"
  },
  "perplexity": {
+  "_comment": "Browser backend: 'backend' is 'mcp' (the default — the patched perplexity-web-mcp server over Chromium, as always) or 'marionette' (Firefox over the Marionette protocol, via the 'marionette' host/port endpoint). Per-install choice; omitting 'backend' changes nothing.",
+  "backend": "mcp",
   "command": [
    "node",
    "{HOME}/perplexity-web-mcp/node_modules/perplexity-web-mcp/dist/index.js",
@@ -40,6 +53,10 @@
   "env": {
    "DISPLAY": ":99"
   },
-  "login_timeout_s": 25
+  "login_timeout_s": 25,
+  "marionette": {
+   "host": "127.0.0.1",
+   "port": 2828
+  }
  }
 }

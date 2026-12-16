@@ -112,12 +112,24 @@ class ChatGPTEngine:
             # absence must fail toward the honest manual step.
             parsed = {}
         if parsed.get("ready"):
-            return {
+            out = {
                 "engine": ENGINE,
                 "state": "ready",
                 "detail": f"Chrome {info}; signed in; model: {parsed.get('current_model') or 'unknown'}",
                 "elapsed_s": round(time.time() - started, 2),
             }
+            # FIX-002 fix pass: surface the selector census's early
+            # warnings in the status record when a census ran with
+            # this probe. They ride as their own key (and a detail
+            # suffix) WITHOUT changing the ready state: the census is
+            # early warning, and a seat serving on a fallback markup
+            # generation is still ready — the warning exists so the
+            # drift is seen before it becomes a failure.
+            census = parsed.get("markup_census")
+            if isinstance(census, dict) and census.get("warnings"):
+                out["markup_warnings"] = census["warnings"]
+                out["detail"] += f"; markup warnings: {', '.join(census['warnings'])}"
+            return out
         return {
             "engine": ENGINE,
             "state": "needs_signin",

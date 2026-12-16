@@ -24,6 +24,19 @@ to the operator (`.perplexity_route.json`, never in config.json); if the
 cached route later dies the same way, the cache is dropped and detection
 runs again. Every switch is logged, and results report the route whenever
 the failsafe is in use — it is a visible fallback, not silent magic.
+
+Firefox/Marionette backend (added Dec 14, 2026, Samuel's direction): the
+engine's browser backend is selectable in config — `backend: "mcp"` (the
+default; everything above) or `backend: "marionette"`, which drives
+Firefox over the Marionette protocol via perplexity_marionette.py instead
+of the MCP server. The choice is per-install config, never a code default
+change: an install that does not name the backend gets exactly the
+behavior it has always had. The two backends share this engine's response
+shapes and status vocabulary, and a result served by Firefox reports
+route "marionette" — the same route-reporting habit as the failsafe.
+The launch-death failsafe above belongs to the MCP/Chromium path only;
+the Marionette backend has its own failure signals (see
+marionette_session.py) and never feeds the launch-death detector.
 """
 
 import json
@@ -34,7 +47,16 @@ import shutil
 import time
 
 from ..mcp_client import McpClient, McpError, McpTimeout
+from ..perplexity_delivery import classify_perplexity_answer
 from .common import looks_like_refusal, response
+from .marionette_session import MarionetteUnavailable
+from .perplexity_marionette import (
+    PerplexityAccessBlockedError,
+    PerplexityDeliveryError,
+    PerplexityMarionetteChallenge,
+    PerplexityMarionetteNeedsSignin,
+    PerplexityMarionetteSession,
+)
 
 ENGINE = "perplexity"
 _THREAD_RE = re.compile(r"\n\nThread:\s*(\S+)\s*$")
@@ -77,6 +99,13 @@ class PerplexityEngine:
         self.cfg = cfg
         self.log = log
         self.login_timeout = int(cfg.get("login_timeout_s", 25))
+        # Browser backend: "mcp" unless the install's config explicitly
+        # selects "marionette" (see the module docstring). Read once at
+        # construction — a running engine never swaps backends mid-life,
+        # so a config edit takes effect on the next engine build, the
+        # same way the launch command already behaves.
+        self.backend = str(cfg.get("backend") or "mcp").strip().lower()
+        self._mx_session = None
         self.client = None
         self._initialized = False
         # Launch route: {"kind": "standard"} or
@@ -329,6 +358,10 @@ class PerplexityEngine:
 
     # -- status --------------------------------------------------------------
     def status(self):
+        if self.backend == "marionette":
+            st = self._status_marionette()
+            st["route"] = "marionette"
+            return st
         st = self._status_once()
         note = self._route_note()
         if note:
@@ -379,7 +412,96 @@ class PerplexityEngine:
             sources = [url for _title, url in _SOURCE_RE.findall(src_block)]
         return text.strip(), thread, sources
 
+    def _fix004_verdict(self, answer, delivery_verified, started, thread=None,
+                        sources=None, prompt=None, signed_in=None, page_signals=None):
+        """Apply the FIX-004 record discipline to a Perplexity answer
+        (Dec 15, 2026): a missing-payload claim is classified against
+        whether delivery was VERIFIED on this route — false claim on
+        the record when it was, an unverified claim (still not a
+        vote) when it was not — and a genuine refusal stays a
+        refusal. Since the soft-wall pass, the classifier also
+        screens for blocked access FIRST (auth_wall and its
+        taxonomy siblings, in perplexity_delivery.py), fed with the
+        turn's auth state and page signals when the route has them.
+
+        Returns (replacement, extras): replacement is a complete
+        result dict that supersedes the normal answer return, or
+        None when the answer stands — in which case extras carries
+        the classification fields (answer_class, delivery_verified,
+        and the wall_suspected flag when the soft tier fired) for
+        the caller to merge into the standing answer's record. The
+        claim/wall text is preserved in `seat_claim` / `wall_text`:
+        evidence is kept, but it is never the recorded answer.
+
+        THE WALL RECORD (the settled contract): status
+        needs_signin, answer None, answer_class "auth_wall",
+        answer_present False, delivery_verified stays TRUE —
+        delivery is a transport fact and the wall proves transport
+        worked; what failed was authentication. See the contract
+        note in perplexity_delivery.py before consuming
+        delivery_verified anywhere."""
+        verdict = classify_perplexity_answer(
+            answer, delivery_verified, is_refusal=looks_like_refusal(answer),
+            prompt=prompt, signed_in=signed_in, page_signals=page_signals)
+        if verdict["outcome"] == "auth_wall":
+            res = response(
+                ENGINE, "needs_signin",
+                error=("Perplexity returned a sign-in wall instead of an "
+                       "answer; the wall text is preserved in wall_text, "
+                       "not counted as an answer (sign-in is the owner's "
+                       "manual step)"),
+                thread=thread, sources=sources, started=started)
+            res["delivery_verified"] = delivery_verified
+            res["answer_class"] = "auth_wall"
+            res["answer_present"] = False
+            res["access_subtype"] = "auth_wall"
+            res["wall_text"] = answer
+            res["wall_evidence"] = verdict["wall_evidence"]
+            return res, {}
+        if verdict["outcome"] in ("access_blocked", "signed_in_wall_conflict"):
+            res = response(
+                ENGINE, "error",
+                error=(f"Perplexity's answer was blocked access "
+                       f"({verdict['outcome']}"
+                       f"{'/' + verdict['access_subtype'] if verdict['access_subtype'] else ''}); "
+                       "the blocked text is preserved in wall_text, not "
+                       "counted as an answer"),
+                thread=thread, sources=sources, started=started)
+            res["failure"] = verdict["failure"]
+            res["delivery_verified"] = delivery_verified
+            res["answer_class"] = verdict["answer_class"]
+            res["answer_present"] = False
+            res["access_subtype"] = verdict["access_subtype"]
+            res["wall_text"] = answer
+            res["wall_evidence"] = verdict["wall_evidence"]
+            return res, {}
+        if verdict["outcome"] == "genuine_refusal":
+            return response(ENGINE, "refused", answer=answer, thread=thread,
+                            sources=sources, started=started), {}
+        if verdict["failure"] is None:
+            extras = {"answer_class": verdict["answer_class"],
+                      "delivery_verified": delivery_verified}
+            if verdict["wall_suspected"]:
+                # The soft tier rides along: the answer stands, the
+                # doubt is on the record with its evidence.
+                extras["wall_suspected"] = True
+                extras["wall_evidence"] = verdict["wall_evidence"]
+            return None, extras
+        res = response(
+            ENGINE, "error",
+            error=(f"Perplexity claimed the consult payload was missing "
+                   f"({verdict['outcome']}); the claim is recorded, not "
+                   "counted as an answer"),
+            thread=thread, sources=sources, started=started)
+        res["failure"] = verdict["failure"]
+        res["seat_claim"] = answer
+        return res, {}
+
     def ask(self, prompt, thread=None, advanced=False, timeout_s=300):
+        if self.backend == "marionette":
+            res = self._ask_marionette(prompt, thread=thread, advanced=advanced, timeout_s=timeout_s)
+            res["route"] = "marionette"
+            return res
         res = self._ask_once(prompt, thread=thread, advanced=advanced, timeout_s=timeout_s)
         note = self._route_note()
         if note:
@@ -417,8 +539,138 @@ class PerplexityEngine:
         answer, out_thread, sources = self._parse(text or "")
         if not answer or answer.startswith("No answer found"):
             return response(ENGINE, "error", error="Perplexity returned no answer (its page structure may have changed, or no session)", started=started)
+        # FIX-004: the MCP route cannot verify delivery (the server
+        # owns the composer), so a missing-payload claim here is
+        # recorded as UNVERIFIED — not counted as an answer, not
+        # called false either. Verified-delivery adjudication is
+        # the segmented test's job (operator/segmented_delivery_test).
+        # The wall screen runs here too, but with no auth state and
+        # no page signals from this route it can only reach the
+        # soft tier — which is the honest reach for a route that
+        # cannot see the page.
+        replacement, extras = self._fix004_verdict(
+            answer, delivery_verified=False, started=started,
+            thread=out_thread, sources=sources, prompt=prompt)
+        if replacement is not None:
+            return replacement
         status = "refused" if looks_like_refusal(answer) else "ok"
-        return response(ENGINE, status, answer=answer, thread=out_thread, sources=sources, started=started)
+        res = response(ENGINE, status, answer=answer, thread=out_thread, sources=sources, started=started)
+        res.update(extras)
+        return res
+
+    # -- Marionette backend ------------------------------------------------
+    # The Firefox route's half of this engine. It deliberately shares
+    # NOTHING with the MCP path's machinery — no McpClient, no route
+    # cache, and above all no launch-death failsafe: that detector is
+    # keyed to the Chromium persistent-context signature, and feeding it
+    # Firefox failures (or broadening it to catch them) would corrupt
+    # the signal the S10 failsafe depends on. Marionette failures arrive
+    # in their own vocabulary (marionette_session's exceptions) and are
+    # mapped to the common shapes right here.
+
+    def _ensure_marionette_session(self):
+        if self._mx_session is None:
+            self._mx_session = PerplexityMarionetteSession(self.cfg.get("marionette") or {}, self.log)
+        return self._mx_session
+
+    def _drop_marionette_session(self):
+        if self._mx_session is not None:
+            self._mx_session.close()
+            self._mx_session = None
+
+    def _status_marionette(self):
+        started = time.time()
+        try:
+            state, detail = self._ensure_marionette_session().probe()
+        except MarionetteUnavailable as exc:
+            # The Firefox route is not running (or its Firefox died):
+            # that is 'unavailable', not an engine error — the same
+            # distinction _status_once draws when its server won't start.
+            self._drop_marionette_session()
+            return {"engine": ENGINE, "state": "unavailable", "detail": f"Firefox/Marionette backend unreachable: {exc}", "elapsed_s": round(time.time() - started, 2)}
+        except Exception as exc:
+            return {"engine": ENGINE, "state": "error", "detail": f"Marionette status probe failed: {exc}", "elapsed_s": round(time.time() - started, 2)}
+        return {"engine": ENGINE, "state": state, "detail": detail, "elapsed_s": round(time.time() - started, 2)}
+
+    def _ask_marionette(self, prompt, thread=None, advanced=False, timeout_s=300):
+        started = time.time()
+        if advanced:
+            # search_advanced has no Marionette equivalent: the web
+            # UI's advanced modes are signed-in UI state, not a
+            # parameter a driver can pass. Say so in the log and run
+            # the standard ask — never silently pretend the advanced
+            # ask happened.
+            self.log("perplexity: 'advanced' has no equivalent on the marionette route; running a standard ask")
+        mx = self._ensure_marionette_session()
+        try:
+            answer, out_thread, sources = mx.ask(prompt, thread=thread, timeout_s=timeout_s)
+        except PerplexityDeliveryError as exc:
+            # FIX-004: delivery_error — the prompt never verifiably
+            # reached the seat, so nothing about the seat can be
+            # inferred. Distinct from every seat-side outcome.
+            res = response(ENGINE, "error", error=str(exc)[:300], started=started)
+            res["failure"] = "delivery_error"
+            return res
+        except PerplexityMarionetteNeedsSignin as exc:
+            res = response(ENGINE, "needs_signin", error=str(exc)[:300], started=started)
+            if exc.wall_text is not None:
+                # FIX-004 soft wall: the session's detector caught
+                # the wall and quarantined its text on the
+                # exception. The record is the settled wall shape —
+                # delivery_verified TRUE (transport worked; auth
+                # failed), answer None, the wall text preserved as
+                # evidence, never as the answer.
+                res["delivery_verified"] = True
+                res["answer_class"] = "auth_wall"
+                res["answer_present"] = False
+                res["access_subtype"] = "auth_wall"
+                res["wall_text"] = exc.wall_text
+                res["wall_evidence"] = exc.wall_evidence
+            return res
+        except PerplexityAccessBlockedError as exc:
+            # Blocked access that is NOT a sign-in wall (challenge /
+            # consent / paywall / signed-in conflict): an error with
+            # the subtype on the record — mapping it to
+            # needs_signin would prescribe the wrong remedy.
+            res = response(ENGINE, "error", error=str(exc)[:300], started=started)
+            res["failure"] = exc.failure
+            res["delivery_verified"] = True
+            res["answer_class"] = "access_blocked"
+            res["answer_present"] = False
+            res["access_subtype"] = exc.subtype
+            res["wall_text"] = exc.wall_text
+            res["wall_evidence"] = exc.wall_evidence
+            return res
+        except MarionetteUnavailable as exc:
+            self._drop_marionette_session()
+            return response(ENGINE, "unavailable", error=f"Firefox/Marionette backend unreachable: {exc}", started=started)
+        except PerplexityMarionetteChallenge as exc:
+            return response(ENGINE, "error", error=str(exc)[:300], started=started)
+        except Exception as exc:
+            return response(ENGINE, "error", error=str(exc)[:300], started=started)
+        if not answer:
+            return response(ENGINE, "error", error="Perplexity returned no answer via the marionette route (its page structure may have changed, or no session)", started=started)
+        # FIX-004: this route's delivery IS verified (composer
+        # read-back + post-submit question check in the session), so
+        # a missing-payload claim here is false on the record. The
+        # session already screened the answer for walls with the
+        # turn's own evidence; its turn context feeds this
+        # record-level classification so both layers judge on the
+        # same signals (a fake session in tests has no context —
+        # the classifier then runs on the answer alone).
+        ctx = getattr(mx, "last_turn_context", None) or {}
+        replacement, extras = self._fix004_verdict(
+            answer, delivery_verified=True, started=started,
+            thread=out_thread, sources=sources, prompt=prompt,
+            signed_in=ctx.get("signed_in"),
+            page_signals=ctx.get("page_signals"))
+        if replacement is not None:
+            return replacement
+        status = "refused" if looks_like_refusal(answer) else "ok"
+        res = response(ENGINE, status, answer=answer, thread=out_thread, sources=sources, started=started)
+        res.update(extras)
+        return res
 
     def close(self):
         self._drop_client()
+        self._drop_marionette_session()
