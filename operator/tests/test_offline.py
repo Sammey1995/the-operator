@@ -205,8 +205,14 @@ class McpServeTests(unittest.TestCase):
             proc.stdin.flush()
             tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             names = [t["name"] for t in tools["result"]["tools"]]
-            self.assertEqual(names, ["ask_gemini", "ask_chatgpt", "ask_perplexity", "panel_status", "panel_judge", "tokencrunch_compress", "tokencrunch_verify"])
-            self.assertNotIn("panel_consult", names)  # project decision: no consensus loop
+            self.assertEqual(names, ["ask_gemini", "ask_chatgpt", "ask_perplexity", "panel_status", "panel_consult", "panel_judge", "tokencrunch_compress", "tokencrunch_verify"])
+            # panel_consult's presence is Samuel's Dec 13, 2026
+            # direction (the five-seat default panel), superseding the
+            # Dec 1, 2026 assertion that used to stand here pinning its
+            # absence. What that old decision actually protected — no
+            # consensus machinery — is pinned instead by
+            # PanelConsultTests.test_consult_never_invokes_the_judge
+            # and by the consult result carrying no verdict of its own.
             call = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                         "params": {"name": "ask_gemini", "arguments": {"prompt": "banana?"}}})
             payload = json.loads(call["result"]["content"][0]["text"])
@@ -2944,6 +2950,79 @@ class GeminiWorkerDaemonRobustnessTests(unittest.TestCase):
         thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
 
+    def test_malformed_line_dropped_silently_by_real_daemon(self):
+        # FIX-032 paired probe (Dec 15, 2026): the fake daemon's
+        # fidelity contract — a malformed request line is dropped
+        # SILENTLY (no reply frame) and the daemon keeps serving —
+        # is asserted here against the REAL _serve_socket, not just
+        # against the fake, so the claim is tested against
+        # production behavior rather than against a reading of it.
+        # The fake-side mirror of this exact exchange lives in
+        # GeminiDaemonTests.test_daemon_survives_malformed_request_line.
+        import socket as socket_mod
+        import threading
+        import time
+
+        import the_operator.switchboard.gemini_web_worker as gww
+
+        class _StubSession:
+            def open(self):
+                return None
+
+        def connect_when_listening(path, deadline_s=10):
+            # Same bind/listen-gap retry as the dead-client test
+            # above: retry until the daemon is actually accepting,
+            # bounded by a deadline.
+            deadline = time.time() + deadline_s
+            while True:
+                sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+                try:
+                    sock.connect(path)
+                    return sock
+                except OSError:
+                    sock.close()
+                    if time.time() >= deadline:
+                        raise
+                    time.sleep(0.025)
+
+        holder = gww._SessionHolder(_StubSession())
+        sock_path = os.path.join(self._tmp_dir(), "gw.sock")
+        thread = threading.Thread(target=gww._serve_socket, args=(holder, sock_path), daemon=True)
+        thread.start()
+
+        # The same garbage bytes the fake is fed in GeminiDaemonTests:
+        # a silent drop means the daemon closes the connection having
+        # sent zero reply bytes — recv returns b"" (EOF), not a frame.
+        bad = connect_when_listening(sock_path)
+        bad.settimeout(10)
+        bad.sendall(b"this is not json {\n")
+        self.assertEqual(bad.recv(4096), b"")
+        bad.close()
+
+        # Still serving: a valid request on a fresh connection gets
+        # its normal ok reply.
+        alive = connect_when_listening(sock_path)
+        alive.settimeout(10)
+        alive.sendall(b'{"id": 2, "op": "open"}\n')
+        buf = b""
+        while b"\n" not in buf:
+            chunk = alive.recv(4096)
+            self.assertTrue(chunk)
+            buf += chunk
+        alive.close()
+        reply = json.loads(buf.split(b"\n")[0])
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["result"])
+
+        # Clean stop so the thread and socket file go away.
+        stop = connect_when_listening(sock_path)
+        stop.settimeout(10)
+        stop.sendall(b'{"id": 3, "op": "shutdown"}\n')
+        stop.recv(4096)
+        stop.close()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+
     def _tmp_dir(self):
         import tempfile
 
@@ -3197,6 +3276,120 @@ class GeminiDaemonTests(unittest.TestCase):
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["route"], "failsafe:browser")
 
+    def _connect_when_listening(self, deadline_s=10):
+        # Same bind/listen-gap retry as
+        # GeminiWorkerDaemonRobustnessTests: the socket FILE appears
+        # at bind(), a moment before listen(); a connect() landing in
+        # that window is refused even though the daemon is healthy.
+        # Retry until the deadline; a daemon that never comes up
+        # re-raises the last refusal and the test fails, as it should.
+        import socket as socket_mod
+        import time
+        deadline = time.time() + deadline_s
+        while True:
+            sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+            try:
+                sock.connect(self._sock)
+                return sock
+            except OSError:
+                sock.close()
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.025)
+
+    def _send_raw_and_read_to_eof(self, payload):
+        # Send raw bytes on a fresh connection and read until the
+        # daemon closes it; returns every byte received. For a
+        # malformed request line the production contract is a SILENT
+        # drop, so the expected return is b"" followed by EOF.
+        sock = self._connect_when_listening()
+        try:
+            sock.settimeout(10)
+            sock.sendall(payload)
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return data
+                data += chunk
+        finally:
+            sock.close()
+
+    def test_daemon_survives_malformed_request_line(self):
+        # FIX-032 (Dec 15, 2026): a malformed request line must be
+        # dropped silently — no reply, connection closed — and the
+        # SAME daemon process must keep serving with its session
+        # state intact, exactly as the real daemon's _serve_socket
+        # guard behaves (the paired probe against the real daemon is
+        # GeminiWorkerDaemonRobustnessTests
+        # .test_malformed_line_dropped_silently_by_real_daemon).
+        # Before the fix, the fake's unguarded json.loads propagated
+        # into the serving loop's finally, which closed the listener
+        # and unlinked the socket file: the whole fake died on one
+        # bad line, session and ask counter destroyed.
+        engine = self._engine()
+        res = engine.ask("one?")
+        self.assertIn("#1", res["answer"])
+
+        # Garbage on a fresh connection: silent drop, zero reply bytes.
+        self.assertEqual(
+            self._send_raw_and_read_to_eof(b"this is not json {\n"), b"")
+
+        # Same process, same session: the ask counter continues at
+        # #2 (a restarted daemon would answer #1 again), and the
+        # socket file the finally would have unlinked is still
+        # there. The engine discards the daemon's Popen handle by
+        # design (the daemon is a detached resident process), so the
+        # continuing counter + surviving socket file ARE the
+        # still-running proof.
+        res = engine.ask("two?")
+        self.assertIn("#2", res["answer"])
+        self.assertTrue(os.path.exists(self._sock))
+        engine.close()
+
+    def test_daemon_survives_invalid_utf8_request_line(self):
+        # The decode sits inside the same production guard as the
+        # parse, so non-UTF-8 bytes get the identical silent drop —
+        # a distinct raise site (UnicodeDecodeError, not
+        # JSONDecodeError) through the same guard.
+        engine = self._engine()
+        res = engine.ask("one?")
+        self.assertIn("#1", res["answer"])
+        self.assertEqual(self._send_raw_and_read_to_eof(b"\xff\xfe\n"), b"")
+        res = engine.ask("two?")
+        self.assertIn("#2", res["answer"])
+        self.assertTrue(os.path.exists(self._sock))
+        engine.close()
+
+    def test_daemon_survives_client_reset_mid_request(self):
+        # Sibling S-1 of FIX-032: a client that sends a partial line
+        # and then resets the connection makes the fake's recv raise
+        # ConnectionResetError. In production _read_line sits inside
+        # the same guard as the parse, so a reset is a silent drop
+        # too; before the fix it killed the fake exactly like a
+        # parse error did. The daemon serves connections strictly
+        # one at a time, so the next ask being answered at all —
+        # with the counter continuing — proves it survived the
+        # reset connection; no sleep is needed to "give it time".
+        import socket as socket_mod
+        import struct
+        engine = self._engine()
+        res = engine.ask("one?")
+        self.assertIn("#1", res["answer"])
+
+        rst = self._connect_when_listening()
+        rst.sendall(b'{"id": 9, "op": "ask", "prompt": "never fin')
+        # SO_LINGER with a zero timeout: close() sends RST instead
+        # of FIN, discarding the partial line in flight.
+        rst.setsockopt(socket_mod.SOL_SOCKET, socket_mod.SO_LINGER,
+                       struct.pack("ii", 1, 0))
+        rst.close()
+
+        res = engine.ask("two?")
+        self.assertIn("#2", res["answer"])
+        self.assertTrue(os.path.exists(self._sock))
+        engine.close()
+
 
 class GeminiRoutingTests(unittest.TestCase):
     """GeminiUseAPI: true = API first, browser ONLY on auth failure;
@@ -3443,6 +3636,219 @@ class GeminiRouteModeTests(unittest.TestCase):
         self.assertEqual(res["route"], "api")
         self.assertIn("FAKE GEMINI ANSWER", res["answer"])
         self.assertEqual(self.session.asked, [])  # browser never touched
+
+
+class PanelConsultTests(unittest.TestCase):
+    """Panel seats + panel_consult (Samuel, Dec 13, 2026): the panel
+    is FIVE seats by default — Gemini Hydrogen and Gemini Neon (the
+    browser route's two picker families, MEDIUM thinking by default),
+    Gemini API (the API route as a seat of its own, not a fallback),
+    ChatGPT, Perplexity — and a consult with no seat selection runs
+    all five, on every install. A per-run override (e.g. Neon HIGH
+    for one consult's judge work) applies to that run only and never
+    rewrites the default."""
+
+    def setUp(self):
+        import the_operator.switchboard.gemini_browser_engine as gbe
+        from fake_gemini_web import FakeGeminiSession
+        self.gbe = gbe
+        self.session = FakeGeminiSession()
+        self._orig_factory = gbe.create_session
+        gbe.create_session = lambda cfg, log: self.session
+        # Hermetic credentials, as in PanelOfflineTests: this machine's
+        # real credentials.conf must never leak routing into these tests.
+        self._env = mock.patch.dict(os.environ, {"PANEL_CREDENTIALS": EMPTY_CONF})
+        self._env.start()
+
+    def tearDown(self):
+        self.gbe.create_session = self._orig_factory
+        self._env.stop()
+
+    def _panel(self, config=None):
+        panel = Panel(config=config if config is not None else fake_config())
+        self.addCleanup(panel.close)
+        return panel
+
+    # -- the defaults themselves -------------------------------------------
+
+    def test_default_panel_is_the_five_seats_in_order(self):
+        from the_operator.panel import DEFAULT_SEATS
+        self.assertEqual(
+            list(DEFAULT_SEATS),
+            ["gemini-hydrogen", "gemini-neon", "gemini-api", "chatgpt", "perplexity"],
+        )
+        panel = self._panel()
+        self.assertEqual(panel.default_seats(), list(DEFAULT_SEATS))
+
+    def test_browser_seats_default_to_medium_thinking(self):
+        from the_operator.panel import SEATS
+        self.assertEqual(SEATS["gemini-hydrogen"]["model"], "hydrogen-medium")
+        self.assertEqual(SEATS["gemini-neon"]["model"], "neon-medium")
+        # The API seat is a first-class seat in the same registry,
+        # pinned to the API route — present in the list by design,
+        # not constructed ad hoc by a consult that wants it.
+        self.assertEqual(SEATS["gemini-api"]["engine"], "gemini")
+        self.assertEqual(SEATS["gemini-api"]["route"], "api")
+
+    # -- a default consult ---------------------------------------------------
+
+    def test_default_consult_asks_all_five_seats(self):
+        panel = self._panel()
+        res = panel.panel_consult("Reply with exactly one word: banana")
+        self.assertEqual(
+            res["seats"],
+            ["gemini-hydrogen", "gemini-neon", "gemini-api", "chatgpt", "perplexity"],
+        )
+        answers = res["answers"]
+        self.assertEqual(set(answers), set(res["seats"]))
+        # Both browser seats spoke through the (fake) web session, at
+        # the default Medium picker selections, in panel order.
+        self.assertEqual(self.session.asked_models, ["hydrogen-medium", "neon-medium"])
+        for seat in ("gemini-hydrogen", "gemini-neon"):
+            self.assertEqual(answers[seat]["status"], "ok")
+            self.assertIn("FAKE BROWSER ANSWER", answers[seat]["answer"])
+            self.assertEqual(answers[seat]["route"], "browser")
+            self.assertEqual(answers[seat]["seat"], seat)
+        # The API seat spoke through the API connector, as itself.
+        self.assertEqual(answers["gemini-api"]["status"], "ok")
+        self.assertIn("FAKE GEMINI ANSWER", answers["gemini-api"]["answer"])
+        self.assertEqual(answers["gemini-api"]["route"], "api")
+        self.assertEqual(answers["gemini-api"]["label"], "Gemini API")
+        # Perplexity answered through its fake server.
+        self.assertEqual(answers["perplexity"]["status"], "ok")
+        self.assertIn("FAKE PPLX ANSWER", answers["perplexity"]["answer"])
+        # ChatGPT's seat is present with its honest outcome (no CDP in
+        # the fake config): a seat that cannot speak is reported, never
+        # dropped and never given a fabricated answer.
+        self.assertEqual(answers["chatgpt"]["status"], "unavailable")
+        self.assertIsNone(answers["chatgpt"]["answer"])
+
+    def test_consult_rounds_carry_the_judge_record_shape(self):
+        panel = self._panel()
+        res = panel.panel_consult("banana?", seats=["gemini-api"])
+        self.assertEqual(len(res["rounds"]), 1)
+        round_answers = res["rounds"][0]["answers"]
+        self.assertEqual(set(round_answers), {"gemini-api"})
+        entry = round_answers["gemini-api"]
+        self.assertEqual(entry["status"], "ok")
+        self.assertIn("FAKE GEMINI ANSWER", entry["answer"])
+        # verdict None: the consult manufactures no judgment — that is
+        # panel_judge's separate, explicit step (Decision 4).
+        self.assertIsNone(entry["verdict"])
+
+    def test_consult_never_invokes_the_judge(self):
+        panel = self._panel()
+        with mock.patch.object(judge_mod, "run_judge") as spy:
+            panel.panel_consult("banana?", seats=["gemini-api"])
+        spy.assert_not_called()
+
+    # -- overrides -------------------------------------------------------------
+
+    def test_per_run_override_applies_once_and_never_sticks(self):
+        from the_operator.panel import SEATS
+        panel = self._panel()
+        res = panel.panel_consult("banana?", models={"gemini-neon": "neon-high"})
+        self.assertEqual(self.session.asked_models, ["hydrogen-medium", "neon-high"])
+        self.assertEqual(res["answers"]["gemini-neon"]["model"], "neon-high")
+        # The default is untouched: the seat definition still says
+        # medium, and the NEXT consult — with no override — asks
+        # medium again. (The banana consult's Neon-HIGH judge is
+        # exactly this shape: an override for one run.)
+        self.assertEqual(SEATS["gemini-neon"]["model"], "neon-medium")
+        self.session.asked_models.clear()
+        panel.panel_consult("banana?")
+        self.assertEqual(self.session.asked_models, ["hydrogen-medium", "neon-medium"])
+
+    def test_standing_config_overrides_sit_between_default_and_run(self):
+        cfg = fake_config()
+        cfg["panel"] = {"seats": None, "models": {"gemini-neon": "neon-low"}}
+        panel = self._panel(config=cfg)
+        panel.panel_consult("banana?", seats=["gemini-hydrogen", "gemini-neon"])
+        self.assertEqual(self.session.asked_models, ["hydrogen-medium", "neon-low"])
+        # ...and a per-run override still beats the standing one.
+        self.session.asked_models.clear()
+        panel.panel_consult("banana?", seats=["gemini-neon"], models={"gemini-neon": "neon-high"})
+        self.assertEqual(self.session.asked_models, ["neon-high"])
+
+    def test_standing_config_seat_list_replaces_the_default(self):
+        cfg = fake_config()
+        cfg["panel"] = {"seats": ["perplexity", "chatgpt"], "models": {}}
+        panel = self._panel(config=cfg)
+        self.assertEqual(panel.default_seats(), ["perplexity", "chatgpt"])
+
+    # -- seat selection and pinning --------------------------------------------
+
+    def test_seat_subset_asks_only_those_seats(self):
+        panel = self._panel()
+        res = panel.panel_consult("banana?", seats=["gemini-api"])
+        self.assertEqual(res["seats"], ["gemini-api"])
+        self.assertEqual(set(res["answers"]), {"gemini-api"})
+        self.assertEqual(self.session.asked, [])  # browser never touched
+
+    def test_unknown_seat_is_an_error_entry_not_a_crash(self):
+        panel = self._panel()
+        res = panel.ask_seat("gemini-turbo", "banana?")
+        self.assertEqual(res["status"], "error")
+        self.assertIn("unknown panel seat", res["error"])
+        # ...and inside a consult it fails as its own entry while the
+        # real seats still speak.
+        out = panel.panel_consult("banana?", seats=["gemini-turbo", "gemini-api"])
+        self.assertEqual(out["answers"]["gemini-turbo"]["status"], "error")
+        self.assertEqual(out["answers"]["gemini-api"]["status"], "ok")
+
+    def test_seats_are_route_pinned_regardless_of_credentials_routing(self):
+        # GeminiRoute=both makes the COMBINED ask_gemini return both
+        # routes' answers in one result. The seats must not inherit
+        # that: Hydrogen is the browser voice and the API seat is the
+        # API voice, each speaking once, on its own route.
+        path = write_conf("GeminiRoute='both'\n")
+        with mock.patch.dict(os.environ, {"PANEL_CREDENTIALS": path}):
+            panel = self._panel()
+            hydrogen = panel.ask_seat("gemini-hydrogen", "banana?")
+            api = panel.ask_seat("gemini-api", "banana?")
+        self.assertEqual(hydrogen["route"], "browser")
+        self.assertIn("FAKE BROWSER ANSWER", hydrogen["answer"])
+        self.assertNotIn("FAKE GEMINI ANSWER", hydrogen["answer"])
+        self.assertEqual(api["route"], "api")
+        self.assertIn("FAKE GEMINI ANSWER", api["answer"])
+        self.assertEqual(self.session.asked, ["banana?"])  # exactly one browser ask
+
+
+class PanelConsultCliTests(unittest.TestCase):
+    """The consult CLI verb end to end (subprocess, fake engines).
+    Only non-browser seats are selected here: a subprocess cannot
+    inherit the in-process fake browser session, and the browser
+    seats are covered in-process by PanelConsultTests."""
+
+    def _write_config(self):
+        cfg = fake_config()
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as fh:
+            json.dump(cfg, fh)
+        return path
+
+    def _run_cli(self, *argv):
+        env = dict(os.environ)
+        env["PANEL_CONFIG"] = self._write_config()
+        env["PANEL_CREDENTIALS"] = EMPTY_CONF
+        return subprocess.run(
+            [sys.executable, os.path.join(REPO, "panel.py"), *argv],
+            capture_output=True, text=True, env=env, timeout=120,
+        )
+
+    def test_consult_verb_json_shape_and_seat_selection(self):
+        proc = self._run_cli("consult", "banana?", "--seat", "gemini-api",
+                             "--seat", "perplexity", "--json")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["seats"], ["gemini-api", "perplexity"])
+        self.assertIn("FAKE GEMINI ANSWER", payload["answers"]["gemini-api"]["answer"])
+        self.assertIn("FAKE PPLX ANSWER", payload["answers"]["perplexity"]["answer"])
+        self.assertEqual(payload["answers"]["gemini-api"]["label"], "Gemini API")
+
+    def test_consult_verb_rejects_a_malformed_model_pair(self):
+        proc = self._run_cli("consult", "banana?", "--model", "neon-high")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("SEAT=MODEL", proc.stderr)
 
 
 class _SpyApiEngine:

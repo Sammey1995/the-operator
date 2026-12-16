@@ -6,6 +6,24 @@ FAKE_GEMINI_KEY_FILE env var (test-only stand-in for
 ~/.config/custom-gemini/api_key) to keep the suite hermetic. All key
 values in tests are fake; the resolved value is echoed in the answer so
 the test can assert precedence.
+
+CONTRACT — the impersonated target is the real resolver
+switchboard/gemini/gemini.py:_fallback_api_key() -> str | None,
+with the same source order (GEMINI_API_KEY, then GOOGLE_API_KEY,
+then the key file) and the same return contract: the stripped key,
+or None when no source yields one. The only deliberate divergence
+is the key-file PATH (the FAKE_GEMINI_KEY_FILE env var instead of
+~/.config/custom-gemini/api_key), stated above — it is what keeps
+the suite hermetic, and it must stay the ONLY divergence: if the
+real precedence or stripping changes, this fake changes with it or
+the precedence tests prove a resolver that no longer exists.
+
+LIFECYCLE / STATE: stateless; the environment and file are re-read
+on every call, like the real resolver. Never raises (see
+_resolve_key). NOT simulated: the credential-layer/surrogate key
+source the real script prefers when present (gemini.py:call checks
+it before _fallback_api_key), malformed key files beyond
+unreadable/empty, and any validation of the key against the API.
 """
 import os
 import sys
@@ -15,6 +33,10 @@ DEFAULT_MODEL = "fake-model-1"
 
 def _resolve_key():
     for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        # Env values are stripped, mirroring the real resolver: an
+        # env var set to whitespace alone counts as unset and falls
+        # through to the next source, rather than "winning" with an
+        # empty key.
         value = os.environ.get(var, "").strip()
         if value:
             return value
@@ -24,7 +46,19 @@ def _resolve_key():
             with open(path, encoding="utf-8") as fh:
                 value = fh.read().strip()
         except OSError:
+            # A key-file read failure returns None, NEVER raises:
+            # "file unreadable" must be indistinguishable from "no
+            # key configured anywhere", because None is the only
+            # failure state the real resolver
+            # (gemini.py:_fallback_api_key) reports — it catches the
+            # same OSError. Raising here would invent a third state
+            # the adapter has no branch for.
             return None
+        # Stripped (key files end in a newline) and `or None` (an
+        # empty/whitespace-only file is "no key", not a key): the
+        # echoed KEY= in cmd_ask is what the precedence assertions
+        # compare, so an unstripped value would fail them for a
+        # formatting reason, not a precedence one.
         return value or None
     return None
 

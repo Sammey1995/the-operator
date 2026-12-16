@@ -1,5 +1,31 @@
 #!/usr/bin/env python3
-"""Fake vendored gemini.py for offline tests (same surface the adapter uses)."""
+"""Fake vendored gemini.py for offline tests (same surface the adapter uses).
+
+CONTRACT — impersonates the vendored Gemini CLI module,
+switchboard/gemini/gemini.py, at the surface the adapter
+(operator/switchboard/gemini_engine.py) consumes: DEFAULT_MODEL plus
+cmd_models() -> int and cmd_ask(model, prompt) -> int, where the int
+is the process-style exit code and all output goes to stdout/stderr
+as printed lines.
+
+Defining choice: failures here are PRINTED "error: ..." lines on
+stderr with return 1 — the behavior of the real script's CLI
+wrappers (switchboard/gemini/gemini.py:run_models/run_ask via
+report_error), which is the path the adapter's subprocess invocation
+actually sees. That is the exact opposite of fake_gemini_raises.py,
+whose cmd_* raise like the real cmd_* functions do in-process; the
+pair exists so both adapter paths are testable, and merging them
+would delete one path's coverage.
+
+LIFECYCLE / STATE: stateless — no key resolution, no I/O beyond
+printing; every call is decided by the prompt's trigger tokens alone
+(see cmd_ask). Never raises: every failure is a printed line + 1.
+
+NOT simulated: key resolution (fake_gemini_keys.py's job), the real
+reply JSON shapes beyond cmd_models' parsed {"count", "models"}
+keys, network/API latency, and any prompt without a trigger token
+getting anything but the echo.
+"""
 import sys
 
 DEFAULT_MODEL = "fake-model-1"
@@ -55,5 +81,10 @@ def cmd_ask(model, prompt):
         print("COUNTERARGUMENT: The strongest counter is that the record behind the conclusion is thin.")
         print("VERDICT: AGREE")
         return 0
+    # Happy path: the answer EMBEDS the prompt (and the model)
+    # because adapter tests assert on answer content and on the
+    # classifier's reading of it, not merely on success — a constant
+    # "ok" answer would pass a success check while proving nothing
+    # about which prompt was answered or which model was used.
     print(f"FAKE GEMINI ANSWER (model={model}): {prompt}")
     return 0

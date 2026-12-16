@@ -149,3 +149,109 @@ def resolve_dedicated_profile(configured=None, *, panel_root=None, existing_cand
     if not os.path.isdir(created):
         os.makedirs(created, exist_ok=True)
     return assert_dedicated_profile(created)
+
+
+
+# ---------------------------------------------------------------------------
+# Orphaned-browser check (FIX-010, Dec 15, 2026)
+#
+# The panel's seat locks (operator/seat_locks.py) exclude live DRIVERS
+# from each other, and flock/locking release the moment a driver
+# process dies. Neither sees a Chromium the dead driver left behind:
+# an orphaned browser keeps holding the seat's profile, and the next
+# launch dies on Chromium's own singleton check with a raw
+# "profile is already in use" error that reads like a seat failure.
+# Lock release is therefore NOT proof the profile is free — before a
+# launch, the profile is checked for a live browser process that
+# names it in --user-data-dir. Finding one is contention
+# (seat_busy with the orphan's PIDs), not an answer failure, and the
+# check never kills anything: reaping a browser is an operator
+# decision, not a launch-path side effect.
+# ---------------------------------------------------------------------------
+
+
+class ProfileInUseError(ProfileGuardError):
+    """A live browser process already holds the seat's profile.
+
+    Carries the holder list (pid + command line per process) so the
+    seat layer can report seat_busy with real holder metadata — the
+    same shape the seat-lock contention report uses."""
+
+    def __init__(self, profile_dir, holders):
+        self.profile_dir = profile_dir
+        self.holders = holders
+        pids = ", ".join(str(h.get("pid")) for h in holders)
+        super().__init__(
+            f"panel browser launch refused: profile {profile_dir} is "
+            f"already held by live browser process(es) (pid {pids}) — "
+            "an earlier driver or worker died without closing its "
+            "browser, or a panel browser is already open on this "
+            "profile; no new browser was launched"
+        )
+
+
+_BROWSER_PROCESS_NAMES = ("chrom", "chrome", "brave", "edge", "msedge")
+
+
+def _cmdline_user_data_dir(cmdline_parts):
+    """The --user-data-dir value from a split command line, or None.
+    Chromium is always launched with the profile spelled this way;
+    matching the exact argument (not a substring of the whole line)
+    keeps an unrelated process that merely mentions the path — an
+    editor, a log tail — from reading as a browser holding it."""
+    for part in cmdline_parts:
+        if part.startswith("--user-data-dir="):
+            return part.split("=", 1)[1]
+    return None
+
+
+def find_profile_browser_processes(profile_dir, proc_root="/proc", exclude_pids=()):
+    """Live browser processes holding `profile_dir`, as a list of
+    {"pid": int, "cmdline": str}. POSIX /proc scan; on a platform
+    without /proc this returns [] — no evidence either way, and the
+    launch itself (Chromium's singleton check) remains the backstop
+    there. Only processes whose executable name looks like a browser
+    AND whose --user-data-dir normalizes to the profile count: both
+    conditions, so the scan cannot mistake a text process for a
+    browser or a different profile's browser for this seat's."""
+    target = _normalized(profile_dir)
+    excluded = set(exclude_pids or ()) | {os.getpid()}
+    holders = []
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return holders
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in excluded:
+            continue
+        try:
+            with open(os.path.join(proc_root, entry, "cmdline"), "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            continue  # died mid-scan, or not ours to read — not evidence
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+        if not parts:
+            continue
+        exe = os.path.basename(parts[0]).lower()
+        if not any(name in exe for name in _BROWSER_PROCESS_NAMES):
+            continue
+        data_dir = _cmdline_user_data_dir(parts)
+        if data_dir is None or _normalized(data_dir) != target:
+            continue
+        holders.append({"pid": pid, "cmdline": " ".join(parts)[:300]})
+    return holders
+
+
+def assert_profile_free(profile_dir, proc_root="/proc"):
+    """Raise ProfileInUseError when a live browser already holds the
+    profile. Called on the launch path AFTER assert_dedicated_profile
+    has validated the directory and BEFORE any browser is started —
+    the pre-launch counterpart to the seat lock, covering the one
+    holder the lock cannot see (a browser whose driver is gone)."""
+    holders = find_profile_browser_processes(profile_dir, proc_root=proc_root)
+    if holders:
+        raise ProfileInUseError(profile_dir, holders)
+    return profile_dir
