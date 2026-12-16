@@ -1,0 +1,1446 @@
+[
+ {
+  "input": "concat-objs.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 0,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 18,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~18 tokens >= raw ~18)"
+   ],
+   "in_bytes": 26,
+   "in_tokens": 18,
+   "in_sha256": "5e97678e989abc581b28d197337ee34f5f43df0d56babac2f83f3c6f048342ca"
+  }
+ },
+ {
+  "input": "concat-objs.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 1,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 18,
+   "stages": [
+    "toonify:skipped (input is not JSON)",
+    "token-gain:NO-GAIN (final ~18 tokens >= raw ~18)"
+   ],
+   "in_bytes": 26,
+   "in_tokens": 18,
+   "in_sha256": "5e97678e989abc581b28d197337ee34f5f43df0d56babac2f83f3c6f048342ca"
+  }
+ },
+ {
+  "input": "concat-objs.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 2,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 18,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~18 tokens >= raw ~18)"
+   ],
+   "in_bytes": 26,
+   "in_tokens": 18,
+   "in_sha256": "5e97678e989abc581b28d197337ee34f5f43df0d56babac2f83f3c6f048342ca"
+  }
+ },
+ {
+  "input": "empty-arr.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 3,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  }
+ },
+ {
+  "input": "empty-arr.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 4,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  }
+ },
+ {
+  "input": "empty-arr.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 5,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  }
+ },
+ {
+  "input": "empty-obj.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 6,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  }
+ },
+ {
+  "input": "empty-obj.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 7,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  }
+ },
+ {
+  "input": "empty-obj.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 8,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  }
+ },
+ {
+  "input": "empty-text.txt",
+  "mode": "headroom",
+  "result": {
+   "job_id": 9,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 0,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~0 tokens >= raw ~0)"
+   ],
+   "in_bytes": 0,
+   "in_tokens": 0,
+   "in_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+ },
+ {
+  "input": "empty-text.txt",
+  "mode": "toon",
+  "result": {
+   "job_id": 10,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 0,
+   "stages": [
+    "toonify:skipped (input is not JSON)",
+    "token-gain:NO-GAIN (final ~0 tokens >= raw ~0)"
+   ],
+   "in_bytes": 0,
+   "in_tokens": 0,
+   "in_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+ },
+ {
+  "input": "empty-text.txt",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 11,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 0,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~0 tokens >= raw ~0)"
+   ],
+   "in_bytes": 0,
+   "in_tokens": 0,
+   "in_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+ },
+ {
+  "input": "logs.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 12,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 10479,
+   "out_tokens": 3723,
+   "out_sha256": "42fc23f2a64e8f869c7a203da27a9141bd37abdd66e0c52790239619adb85ae9",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(100->len=10376)",
+    "token-gain:ok (~7117 -> ~3723 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 22042,
+   "in_tokens": 7117,
+   "in_sha256": "aa57149184adf2c4969b6f15608e61b0db0b817bc67ae7d922a60015095757ab"
+  },
+  "output_file": "logs.json.headroom.out",
+  "output_sha256": "42fc23f2a64e8f869c7a203da27a9141bd37abdd66e0c52790239619adb85ae9"
+ },
+ {
+  "input": "logs.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 13,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 18641,
+   "out_tokens": 5815,
+   "out_sha256": "37c968864685008c88acf2b1e2a8b766afc0356eb730cf9c7a725791ca507ad2",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (22042 -> 18641 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~7117 -> ~5815 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 22042,
+   "in_tokens": 7117,
+   "in_sha256": "aa57149184adf2c4969b6f15608e61b0db0b817bc67ae7d922a60015095757ab"
+  },
+  "output_file": "logs.json.toon.out",
+  "output_sha256": "37c968864685008c88acf2b1e2a8b766afc0356eb730cf9c7a725791ca507ad2"
+ },
+ {
+  "input": "logs.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 14,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 10479,
+   "out_tokens": 3723,
+   "out_sha256": "42fc23f2a64e8f869c7a203da27a9141bd37abdd66e0c52790239619adb85ae9",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(100->len=10376)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~7117 -> ~3723 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 22042,
+   "in_tokens": 7117,
+   "in_sha256": "aa57149184adf2c4969b6f15608e61b0db0b817bc67ae7d922a60015095757ab"
+  },
+  "output_file": "logs.json.pipeline.out",
+  "output_sha256": "42fc23f2a64e8f869c7a203da27a9141bd37abdd66e0c52790239619adb85ae9"
+ },
+ {
+  "input": "nested-deep.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 15,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 744,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~744 tokens >= raw ~744)"
+   ],
+   "in_bytes": 1701,
+   "in_tokens": 744,
+   "in_sha256": "a8974371259d0a879dd95a83efcdfccfde6f9324717ddc27856b1e150441adfe"
+  }
+ },
+ {
+  "input": "nested-deep.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 16,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 744,
+   "stages": [
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~744 tokens >= raw ~744)"
+   ],
+   "in_bytes": 1701,
+   "in_tokens": 744,
+   "in_sha256": "a8974371259d0a879dd95a83efcdfccfde6f9324717ddc27856b1e150441adfe"
+  }
+ },
+ {
+  "input": "nested-deep.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 17,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 744,
+   "stages": [
+    "headroom:passthrough",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~744 tokens >= raw ~744)"
+   ],
+   "in_bytes": 1701,
+   "in_tokens": 744,
+   "in_sha256": "a8974371259d0a879dd95a83efcdfccfde6f9324717ddc27856b1e150441adfe"
+  }
+ },
+ {
+  "input": "nested.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 18,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 192,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~192 tokens >= raw ~192)"
+   ],
+   "in_bytes": 570,
+   "in_tokens": 192,
+   "in_sha256": "9b6dbd18c4c762fa968677e11226d0e06b2a77d239a4cff8f763501da08d4c68"
+  }
+ },
+ {
+  "input": "nested.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 19,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 322,
+   "out_tokens": 126,
+   "out_sha256": "8fed0eeeca4da333e1884e67cef7a9f2847503e0a200c59a7af50a45a249a042",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (570 -> 322 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~192 -> ~126 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 570,
+   "in_tokens": 192,
+   "in_sha256": "9b6dbd18c4c762fa968677e11226d0e06b2a77d239a4cff8f763501da08d4c68"
+  },
+  "output_file": "nested.json.toon.out",
+  "output_sha256": "8fed0eeeca4da333e1884e67cef7a9f2847503e0a200c59a7af50a45a249a042"
+ },
+ {
+  "input": "nested.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 20,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 322,
+   "out_tokens": 126,
+   "out_sha256": "8fed0eeeca4da333e1884e67cef7a9f2847503e0a200c59a7af50a45a249a042",
+   "headroom_verified": true,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "headroom:passthrough",
+    "toonify:applied (570 -> 322 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~192 -> ~126 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)",
+    "headroom:verified (stage output recovered == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 570,
+   "in_tokens": 192,
+   "in_sha256": "9b6dbd18c4c762fa968677e11226d0e06b2a77d239a4cff8f763501da08d4c68"
+  },
+  "output_file": "nested.json.pipeline.out",
+  "output_sha256": "8fed0eeeca4da333e1884e67cef7a9f2847503e0a200c59a7af50a45a249a042"
+ },
+ {
+  "input": "prose.txt",
+  "mode": "headroom",
+  "result": {
+   "job_id": 21,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 415,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~415 tokens >= raw ~415)"
+   ],
+   "in_bytes": 1877,
+   "in_tokens": 415,
+   "in_sha256": "392dc65a8fa9b87e486f48c7b3d5c142132048fa7d4ebf76445e1e7a7a9975aa"
+  }
+ },
+ {
+  "input": "prose.txt",
+  "mode": "toon",
+  "result": {
+   "job_id": 22,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 415,
+   "stages": [
+    "toonify:skipped (input is not JSON)",
+    "token-gain:NO-GAIN (final ~415 tokens >= raw ~415)"
+   ],
+   "in_bytes": 1877,
+   "in_tokens": 415,
+   "in_sha256": "392dc65a8fa9b87e486f48c7b3d5c142132048fa7d4ebf76445e1e7a7a9975aa"
+  }
+ },
+ {
+  "input": "prose.txt",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 23,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 415,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~415 tokens >= raw ~415)"
+   ],
+   "in_bytes": 1877,
+   "in_tokens": 415,
+   "in_sha256": "392dc65a8fa9b87e486f48c7b3d5c142132048fa7d4ebf76445e1e7a7a9975aa"
+  }
+ },
+ {
+  "input": "records.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 24,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1162,
+   "out_tokens": 670,
+   "out_sha256": "e123329fd0966f1c7f1743d19798fb021152b34077147cb82f3cdadc570fe091",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(50->len=1109)",
+    "token-gain:ok (~1852 -> ~670 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 4310,
+   "in_tokens": 1852,
+   "in_sha256": "07ce1211c2aae2407b9839518945d8ac1a8a905325f58967cf6a0074e648f57d"
+  },
+  "output_file": "records.json.headroom.out",
+  "output_sha256": "e123329fd0966f1c7f1743d19798fb021152b34077147cb82f3cdadc570fe091"
+ },
+ {
+  "input": "records.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 25,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1163,
+   "out_tokens": 637,
+   "out_sha256": "7ec6dfa5f1d91309c76e42e46ea25036f0be19d4478e40f95bf493406b17c95c",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (4310 -> 1163 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~1852 -> ~637 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 4310,
+   "in_tokens": 1852,
+   "in_sha256": "07ce1211c2aae2407b9839518945d8ac1a8a905325f58967cf6a0074e648f57d"
+  },
+  "output_file": "records.json.toon.out",
+  "output_sha256": "7ec6dfa5f1d91309c76e42e46ea25036f0be19d4478e40f95bf493406b17c95c"
+ },
+ {
+  "input": "records.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 26,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1162,
+   "out_tokens": 670,
+   "out_sha256": "e123329fd0966f1c7f1743d19798fb021152b34077147cb82f3cdadc570fe091",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(50->len=1109)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~1852 -> ~670 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 4310,
+   "in_tokens": 1852,
+   "in_sha256": "07ce1211c2aae2407b9839518945d8ac1a8a905325f58967cf6a0074e648f57d"
+  },
+  "output_file": "records.json.pipeline.out",
+  "output_sha256": "e123329fd0966f1c7f1743d19798fb021152b34077147cb82f3cdadc570fe091"
+ },
+ {
+  "input": "rows-bigints.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 27,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 732,
+   "out_tokens": 310,
+   "out_sha256": "e0e69ac789b733d30b695d5279621e3bd62db113b8eac6f5e546118590c5669d",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(30->len=699)",
+    "token-gain:ok (~541 -> ~310 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 1130,
+   "in_tokens": 541,
+   "in_sha256": "7381c3d8ec1b490ebed7e1576bbc1b0b226e1adc9d29143c22656d7312c96162"
+  },
+  "output_file": "rows-bigints.json.headroom.out",
+  "output_sha256": "e0e69ac789b733d30b695d5279621e3bd62db113b8eac6f5e546118590c5669d"
+ },
+ {
+  "input": "rows-bigints.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 28,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 751,
+   "out_tokens": 366,
+   "out_sha256": "e3c1e19abfeb39fb6beee6de360ea00111b6d63f64bb03cbf5756c5f86ef3f12",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (1130 -> 751 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~541 -> ~366 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 1130,
+   "in_tokens": 541,
+   "in_sha256": "7381c3d8ec1b490ebed7e1576bbc1b0b226e1adc9d29143c22656d7312c96162"
+  },
+  "output_file": "rows-bigints.json.toon.out",
+  "output_sha256": "e3c1e19abfeb39fb6beee6de360ea00111b6d63f64bb03cbf5756c5f86ef3f12"
+ },
+ {
+  "input": "rows-bigints.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 29,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 732,
+   "out_tokens": 310,
+   "out_sha256": "e0e69ac789b733d30b695d5279621e3bd62db113b8eac6f5e546118590c5669d",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(30->len=699)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~541 -> ~310 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 1130,
+   "in_tokens": 541,
+   "in_sha256": "7381c3d8ec1b490ebed7e1576bbc1b0b226e1adc9d29143c22656d7312c96162"
+  },
+  "output_file": "rows-bigints.json.pipeline.out",
+  "output_sha256": "e0e69ac789b733d30b695d5279621e3bd62db113b8eac6f5e546118590c5669d"
+ },
+ {
+  "input": "rows-floats.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 30,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1848,
+   "out_tokens": 1239,
+   "out_sha256": "196d8a5e977bd9ec7ae8157bb666f2284f461dd49b5d97b7627a7590f4f1fe57",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(240->len=1605)",
+    "token-gain:ok (~2161 -> ~1239 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 3510,
+   "in_tokens": 2161,
+   "in_sha256": "eae0374b9f46100f573fb0deb9a09d5ea1d7c5ea3d2c9fe4c17da20201e0a4ad"
+  },
+  "output_file": "rows-floats.json.headroom.out",
+  "output_sha256": "196d8a5e977bd9ec7ae8157bb666f2284f461dd49b5d97b7627a7590f4f1fe57"
+ },
+ {
+  "input": "rows-floats.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 31,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 2529,
+   "out_tokens": 1595,
+   "out_sha256": "e4d38f09230be030b23eeb7a0cdd0e3e019e2e0037852b2746fd5e9ec90e6c81",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (3510 -> 2529 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~2161 -> ~1595 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 3510,
+   "in_tokens": 2161,
+   "in_sha256": "eae0374b9f46100f573fb0deb9a09d5ea1d7c5ea3d2c9fe4c17da20201e0a4ad"
+  },
+  "output_file": "rows-floats.json.toon.out",
+  "output_sha256": "e4d38f09230be030b23eeb7a0cdd0e3e019e2e0037852b2746fd5e9ec90e6c81"
+ },
+ {
+  "input": "rows-floats.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 32,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1848,
+   "out_tokens": 1239,
+   "out_sha256": "196d8a5e977bd9ec7ae8157bb666f2284f461dd49b5d97b7627a7590f4f1fe57",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(240->len=1605)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~2161 -> ~1239 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 3510,
+   "in_tokens": 2161,
+   "in_sha256": "eae0374b9f46100f573fb0deb9a09d5ea1d7c5ea3d2c9fe4c17da20201e0a4ad"
+  },
+  "output_file": "rows-floats.json.pipeline.out",
+  "output_sha256": "196d8a5e977bd9ec7ae8157bb666f2284f461dd49b5d97b7627a7590f4f1fe57"
+ },
+ {
+  "input": "rows-mixed-types.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 33,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 2667,
+   "out_tokens": 1482,
+   "out_sha256": "b780a8a2d50cd33a7be203e5702116929848372154d417321ebfa2bf8ff9a02a",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(240->len=2004)",
+    "token-gain:ok (~3062 -> ~1482 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 5880,
+   "in_tokens": 3062,
+   "in_sha256": "4e61c118def00dc5955347e69bcad01dd74b3ae4ea38b049b7ba937c2299df54"
+  },
+  "output_file": "rows-mixed-types.json.headroom.out",
+  "output_sha256": "b780a8a2d50cd33a7be203e5702116929848372154d417321ebfa2bf8ff9a02a"
+ },
+ {
+  "input": "rows-mixed-types.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 34,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 3036,
+   "out_tokens": 2236,
+   "out_sha256": "10cd0976f977d114ffa1ef505674e4a1783b149634108e004874452c2c368682",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (5880 -> 3036 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~3062 -> ~2236 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 5880,
+   "in_tokens": 3062,
+   "in_sha256": "4e61c118def00dc5955347e69bcad01dd74b3ae4ea38b049b7ba937c2299df54"
+  }
+ },
+ {
+  "input": "rows-mixed-types.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 35,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 2667,
+   "out_tokens": 1482,
+   "out_sha256": "b780a8a2d50cd33a7be203e5702116929848372154d417321ebfa2bf8ff9a02a",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(240->len=2004)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~3062 -> ~1482 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 5880,
+   "in_tokens": 3062,
+   "in_sha256": "4e61c118def00dc5955347e69bcad01dd74b3ae4ea38b049b7ba937c2299df54"
+  },
+  "output_file": "rows-mixed-types.json.pipeline.out",
+  "output_sha256": "b780a8a2d50cd33a7be203e5702116929848372154d417321ebfa2bf8ff9a02a"
+ },
+ {
+  "input": "rows-nulls.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 36,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1515,
+   "out_tokens": 775,
+   "out_sha256": "77013ff1386a38509b5064a4fb58b622e6e1483376b2aaf59d8c428212c59f72",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(160->len=1352)",
+    "token-gain:ok (~2361 -> ~775 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 4120,
+   "in_tokens": 2361,
+   "in_sha256": "07ed0d7159234fbfd6bdb5751d6ef308cfe0ce90161e683ba626c2b036413196"
+  },
+  "output_file": "rows-nulls.json.headroom.out",
+  "output_sha256": "77013ff1386a38509b5064a4fb58b622e6e1483376b2aaf59d8c428212c59f72"
+ },
+ {
+  "input": "rows-nulls.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 37,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 2442,
+   "stages": [
+    "toonify:applied (4120 -> 4046 chars; strict type-aware round-trip identical)",
+    "token-gain:NO-GAIN (final ~2442 tokens >= raw ~2361)"
+   ],
+   "in_bytes": 4120,
+   "in_tokens": 2361,
+   "in_sha256": "07ed0d7159234fbfd6bdb5751d6ef308cfe0ce90161e683ba626c2b036413196"
+  }
+ },
+ {
+  "input": "rows-nulls.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 38,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1515,
+   "out_tokens": 775,
+   "out_sha256": "77013ff1386a38509b5064a4fb58b622e6e1483376b2aaf59d8c428212c59f72",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(160->len=1352)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~2361 -> ~775 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 4120,
+   "in_tokens": 2361,
+   "in_sha256": "07ed0d7159234fbfd6bdb5751d6ef308cfe0ce90161e683ba626c2b036413196"
+  },
+  "output_file": "rows-nulls.json.pipeline.out",
+  "output_sha256": "77013ff1386a38509b5064a4fb58b622e6e1483376b2aaf59d8c428212c59f72"
+ },
+ {
+  "input": "rows-unicode.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 39,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 897,
+   "out_tokens": 381,
+   "out_sha256": "7ac9739a7ae0a9dd7de77f5c1ebfb803400467fc72d61551bc65f83358efea25",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(60->len=834)",
+    "token-gain:ok (~854 -> ~381 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 2244,
+   "in_tokens": 854,
+   "in_sha256": "76d92eeec4e07ed9515e43c5ce19c6cad8a4eb1a518ec6e4254cad3d00be3f52"
+  },
+  "output_file": "rows-unicode.json.headroom.out",
+  "output_sha256": "7ac9739a7ae0a9dd7de77f5c1ebfb803400467fc72d61551bc65f83358efea25"
+ },
+ {
+  "input": "rows-unicode.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 40,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 940,
+   "out_tokens": 439,
+   "out_sha256": "13e2228903145309e87681af51b00b2a0859fe955e2c5146dd8393787d0753d0",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (2088 -> 784 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~854 -> ~439 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 2244,
+   "in_tokens": 854,
+   "in_sha256": "76d92eeec4e07ed9515e43c5ce19c6cad8a4eb1a518ec6e4254cad3d00be3f52"
+  },
+  "output_file": "rows-unicode.json.toon.out",
+  "output_sha256": "13e2228903145309e87681af51b00b2a0859fe955e2c5146dd8393787d0753d0"
+ },
+ {
+  "input": "rows-unicode.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 41,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 897,
+   "out_tokens": 381,
+   "out_sha256": "7ac9739a7ae0a9dd7de77f5c1ebfb803400467fc72d61551bc65f83358efea25",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(60->len=834)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~854 -> ~381 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 2244,
+   "in_tokens": 854,
+   "in_sha256": "76d92eeec4e07ed9515e43c5ce19c6cad8a4eb1a518ec6e4254cad3d00be3f52"
+  },
+  "output_file": "rows-unicode.json.pipeline.out",
+  "output_sha256": "7ac9739a7ae0a9dd7de77f5c1ebfb803400467fc72d61551bc65f83358efea25"
+ },
+ {
+  "input": "rows-uniform-200.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 42,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 6951,
+   "out_tokens": 2016,
+   "out_sha256": "e9c70969c1b865177e62c1abe804d5dd98831f2d3439d846bda5ce90c480a0b3",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(200->len=6748)",
+    "token-gain:ok (~5601 -> ~2016 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 16890,
+   "in_tokens": 5601,
+   "in_sha256": "4f2c42e55366d4b2e429cdce79dcf2accef385b0475afb427923f83bea429c13"
+  },
+  "output_file": "rows-uniform-200.json.headroom.out",
+  "output_sha256": "e9c70969c1b865177e62c1abe804d5dd98831f2d3439d846bda5ce90c480a0b3"
+ },
+ {
+  "input": "rows-uniform-200.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 43,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 7126,
+   "out_tokens": 2210,
+   "out_sha256": "693d6330835ca1e30a9cb21fd309785709da86896160caecec744a753c3b3c20",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (16890 -> 7126 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~5601 -> ~2210 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 16890,
+   "in_tokens": 5601,
+   "in_sha256": "4f2c42e55366d4b2e429cdce79dcf2accef385b0475afb427923f83bea429c13"
+  },
+  "output_file": "rows-uniform-200.json.toon.out",
+  "output_sha256": "693d6330835ca1e30a9cb21fd309785709da86896160caecec744a753c3b3c20"
+ },
+ {
+  "input": "rows-uniform-200.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 44,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 6951,
+   "out_tokens": 2016,
+   "out_sha256": "e9c70969c1b865177e62c1abe804d5dd98831f2d3439d846bda5ce90c480a0b3",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(200->len=6748)",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:ok (~5601 -> ~2016 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 16890,
+   "in_tokens": 5601,
+   "in_sha256": "4f2c42e55366d4b2e429cdce79dcf2accef385b0475afb427923f83bea429c13"
+  },
+  "output_file": "rows-uniform-200.json.pipeline.out",
+  "output_sha256": "e9c70969c1b865177e62c1abe804d5dd98831f2d3439d846bda5ce90c480a0b3"
+ },
+ {
+  "input": "rows-uniform-5.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 45,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 141,
+   "stages": [
+    "headroom:none:adaptive_at_limit(5->5)",
+    "token-gain:NO-GAIN (final ~141 tokens >= raw ~141)"
+   ],
+   "in_bytes": 415,
+   "in_tokens": 141,
+   "in_sha256": "b3a23f49a3619a27d87cd5355d1585d17499faa47b5fac0f3b5eb740f36413c7"
+  }
+ },
+ {
+  "input": "rows-uniform-5.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 46,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 204,
+   "out_tokens": 65,
+   "out_sha256": "5755261cd1c6d212e5eeda531fc1c60dbd712b55ea900ac5825765c1ef3cacf3",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (415 -> 204 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~141 -> ~65 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 415,
+   "in_tokens": 141,
+   "in_sha256": "b3a23f49a3619a27d87cd5355d1585d17499faa47b5fac0f3b5eb740f36413c7"
+  },
+  "output_file": "rows-uniform-5.json.toon.out",
+  "output_sha256": "5755261cd1c6d212e5eeda531fc1c60dbd712b55ea900ac5825765c1ef3cacf3"
+ },
+ {
+  "input": "rows-uniform-5.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 47,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 204,
+   "out_tokens": 65,
+   "out_sha256": "5755261cd1c6d212e5eeda531fc1c60dbd712b55ea900ac5825765c1ef3cacf3",
+   "headroom_verified": true,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "headroom:none:adaptive_at_limit(5->5)",
+    "toonify:applied (415 -> 204 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~141 -> ~65 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)",
+    "headroom:verified (stage output recovered == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 415,
+   "in_tokens": 141,
+   "in_sha256": "b3a23f49a3619a27d87cd5355d1585d17499faa47b5fac0f3b5eb740f36413c7"
+  },
+  "output_file": "rows-uniform-5.json.pipeline.out",
+  "output_sha256": "5755261cd1c6d212e5eeda531fc1c60dbd712b55ea900ac5825765c1ef3cacf3"
+ },
+ {
+  "input": "rows.jsonl",
+  "mode": "headroom",
+  "result": {
+   "job_id": 48,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 720,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~720 tokens >= raw ~720)"
+   ],
+   "in_bytes": 1779,
+   "in_tokens": 720,
+   "in_sha256": "521e740d6b259889d09fe6ce0d9ef2d1ca807a08983263e6b1e1c552c674d9aa"
+  }
+ },
+ {
+  "input": "rows.jsonl",
+  "mode": "toon",
+  "result": {
+   "job_id": 49,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 720,
+   "stages": [
+    "toonify:skipped (input is not JSON)",
+    "token-gain:NO-GAIN (final ~720 tokens >= raw ~720)"
+   ],
+   "in_bytes": 1779,
+   "in_tokens": 720,
+   "in_sha256": "521e740d6b259889d09fe6ce0d9ef2d1ca807a08983263e6b1e1c552c674d9aa"
+  }
+ },
+ {
+  "input": "rows.jsonl",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 50,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 720,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~720 tokens >= raw ~720)"
+   ],
+   "in_bytes": 1779,
+   "in_tokens": 720,
+   "in_sha256": "521e740d6b259889d09fe6ce0d9ef2d1ca807a08983263e6b1e1c552c674d9aa"
+  }
+ },
+ {
+  "input": "scalar-bool.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 51,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 4,
+   "in_tokens": 1,
+   "in_sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+  }
+ },
+ {
+  "input": "scalar-bool.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 52,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 4,
+   "in_tokens": 1,
+   "in_sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+  }
+ },
+ {
+  "input": "scalar-bool.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 53,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 4,
+   "in_tokens": 1,
+   "in_sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+  }
+ },
+ {
+  "input": "scalar-int.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 54,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+  }
+ },
+ {
+  "input": "scalar-int.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 55,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+  }
+ },
+ {
+  "input": "scalar-int.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 56,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:passthrough",
+    "toonify:no-gain (kept pre-Toonify form)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 2,
+   "in_tokens": 1,
+   "in_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+  }
+ },
+ {
+  "input": "scalar-null.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 57,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 4,
+   "in_tokens": 1,
+   "in_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+  }
+ },
+ {
+  "input": "scalar-null.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 58,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 1,
+   "stages": [
+    "toonify:skipped (input is not JSON)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 4,
+   "in_tokens": 1,
+   "in_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+  }
+ },
+ {
+  "input": "scalar-null.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 59,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
+   "out_tokens": 1,
+   "stages": [
+    "headroom:skipped (input is not JSON; prose passes through)",
+    "token-gain:NO-GAIN (final ~1 tokens >= raw ~1)"
+   ],
+   "in_bytes": 4,
+   "in_tokens": 1,
+   "in_sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+  }
+ },
+ {
+  "input": "scalar-string.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 60,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 3,
+   "stages": [
+    "headroom:passthrough",
+    "token-gain:NO-GAIN (final ~3 tokens >= raw ~3)"
+   ],
+   "in_bytes": 7,
+   "in_tokens": 3,
+   "in_sha256": "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
+  }
+ },
+ {
+  "input": "scalar-string.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 61,
+   "status": "FAILED-VERIFY-TOON",
+   "reason_code": "toon-round-trip",
+   "reason": "TOON decode round-trip did not reproduce the input",
+   "stages": [
+    "toonify:DISCARDED (decode round-trip differs) \u2014 pre-Toonify form kept"
+   ],
+   "in_bytes": 7,
+   "in_tokens": 3,
+   "in_sha256": "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
+  }
+ },
+ {
+  "input": "scalar-string.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 62,
+   "status": "NO-GAIN",
+   "reason_code": "no-gain",
+   "reason": "tokens not reduced",
+   "out_tokens": 3,
+   "stages": [
+    "headroom:passthrough",
+    "toonify:DISCARDED (decode round-trip differs) \u2014 pre-Toonify form kept",
+    "token-gain:NO-GAIN (final ~3 tokens >= raw ~3)"
+   ],
+   "in_bytes": 7,
+   "in_tokens": 3,
+   "in_sha256": "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
+  }
+ },
+ {
+  "input": "wrapped-table.json",
+  "mode": "headroom",
+  "result": {
+   "job_id": 63,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1093,
+   "out_tokens": 323,
+   "out_sha256": "5c8b82d9d2f4439e30ca4f97fd14dc92bac4b9885bddb3fa7b8158291a5912a5",
+   "headroom_verified": true,
+   "toon_verified": false,
+   "toon_verify_how": null,
+   "stages": [
+    "headroom:lossless:table(30->len=1037)",
+    "token-gain:ok (~849 -> ~323 tokens)",
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 2536,
+   "in_tokens": 849,
+   "in_sha256": "33f940eae7d6e229e215bc6e55bf58f50b301c12c7b152d3049137a5ff54ccf4"
+  },
+  "output_file": "wrapped-table.json.headroom.out",
+  "output_sha256": "5c8b82d9d2f4439e30ca4f97fd14dc92bac4b9885bddb3fa7b8158291a5912a5"
+ },
+ {
+  "input": "wrapped-table.json",
+  "mode": "toon",
+  "result": {
+   "job_id": 64,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1092,
+   "out_tokens": 346,
+   "out_sha256": "1d2a3448f39b40236faba24f63731e266cb5f78bfe633751307d194ee5433ac7",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "toonify:applied (2536 -> 1092 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~849 -> ~346 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
+   ],
+   "in_bytes": 2536,
+   "in_tokens": 849,
+   "in_sha256": "33f940eae7d6e229e215bc6e55bf58f50b301c12c7b152d3049137a5ff54ccf4"
+  },
+  "output_file": "wrapped-table.json.toon.out",
+  "output_sha256": "1d2a3448f39b40236faba24f63731e266cb5f78bfe633751307d194ee5433ac7"
+ },
+ {
+  "input": "wrapped-table.json",
+  "mode": "pipeline",
+  "result": {
+   "job_id": 65,
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 1089,
+   "out_tokens": 322,
+   "out_sha256": "811fd9199ca6fc395b9bf677eb203d73e6dc164e577ee7bba68d8268fada2b19",
+   "headroom_verified": true,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
+   "stages": [
+    "headroom:lossless:table(30->len=1037)",
+    "toonify:applied (1093 -> 1089 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~849 -> ~322 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)",
+    "headroom:verified (stage output recovered == original data; absent-key \u2261 null normalization of the table format applied)"
+   ],
+   "in_bytes": 2536,
+   "in_tokens": 849,
+   "in_sha256": "33f940eae7d6e229e215bc6e55bf58f50b301c12c7b152d3049137a5ff54ccf4"
+  },
+  "output_file": "wrapped-table.json.pipeline.out",
+  "output_sha256": "811fd9199ca6fc395b9bf677eb203d73e6dc164e577ee7bba68d8268fada2b19"
+ }
+]

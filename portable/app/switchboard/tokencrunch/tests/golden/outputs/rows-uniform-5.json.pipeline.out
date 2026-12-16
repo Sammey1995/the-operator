@@ -1,0 +1,6 @@
+[5]{level,message,status_code,ms}:
+  INFO,request 0 completed,200,12
+  INFO,request 1 completed,200,13
+  INFO,request 2 completed,200,14
+  INFO,request 3 completed,200,15
+  INFO,request 4 completed,200,16

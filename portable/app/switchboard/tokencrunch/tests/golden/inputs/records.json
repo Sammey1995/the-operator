@@ -1,0 +1,302 @@
+[
+  {
+    "sku": "SKU-1000",
+    "qty": 0,
+    "price": 1.5,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1001",
+    "qty": 1,
+    "price": 1.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1002",
+    "qty": 2,
+    "price": 2.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1003",
+    "qty": 3,
+    "price": 2.25,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1004",
+    "qty": 4,
+    "price": 2.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1005",
+    "qty": 5,
+    "price": 2.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1006",
+    "qty": 6,
+    "price": 3.0,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1007",
+    "qty": 0,
+    "price": 3.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1008",
+    "qty": 1,
+    "price": 3.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1009",
+    "qty": 2,
+    "price": 3.75,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1010",
+    "qty": 3,
+    "price": 4.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1011",
+    "qty": 4,
+    "price": 4.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1012",
+    "qty": 5,
+    "price": 4.5,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1013",
+    "qty": 6,
+    "price": 4.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1014",
+    "qty": 0,
+    "price": 5.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1015",
+    "qty": 1,
+    "price": 5.25,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1016",
+    "qty": 2,
+    "price": 5.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1017",
+    "qty": 3,
+    "price": 5.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1018",
+    "qty": 4,
+    "price": 6.0,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1019",
+    "qty": 5,
+    "price": 6.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1020",
+    "qty": 6,
+    "price": 6.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1021",
+    "qty": 0,
+    "price": 6.75,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1022",
+    "qty": 1,
+    "price": 7.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1023",
+    "qty": 2,
+    "price": 7.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1024",
+    "qty": 3,
+    "price": 7.5,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1025",
+    "qty": 4,
+    "price": 7.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1026",
+    "qty": 5,
+    "price": 8.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1027",
+    "qty": 6,
+    "price": 8.25,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1028",
+    "qty": 0,
+    "price": 8.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1029",
+    "qty": 1,
+    "price": 8.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1030",
+    "qty": 2,
+    "price": 9.0,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1031",
+    "qty": 3,
+    "price": 9.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1032",
+    "qty": 4,
+    "price": 9.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1033",
+    "qty": 5,
+    "price": 9.75,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1034",
+    "qty": 6,
+    "price": 10.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1035",
+    "qty": 0,
+    "price": 10.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1036",
+    "qty": 1,
+    "price": 10.5,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1037",
+    "qty": 2,
+    "price": 10.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1038",
+    "qty": 3,
+    "price": 11.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1039",
+    "qty": 4,
+    "price": 11.25,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1040",
+    "qty": 5,
+    "price": 11.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1041",
+    "qty": 6,
+    "price": 11.75,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1042",
+    "qty": 0,
+    "price": 12.0,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1043",
+    "qty": 1,
+    "price": 12.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1044",
+    "qty": 2,
+    "price": 12.5,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1045",
+    "qty": 3,
+    "price": 12.75,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1046",
+    "qty": 4,
+    "price": 13.0,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1047",
+    "qty": 5,
+    "price": 13.25,
+    "in_stock": true
+  },
+  {
+    "sku": "SKU-1048",
+    "qty": 6,
+    "price": 13.5,
+    "in_stock": false
+  },
+  {
+    "sku": "SKU-1049",
+    "qty": 0,
+    "price": 13.75,
+    "in_stock": true
+  }
+]
