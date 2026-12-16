@@ -3,10 +3,15 @@ Browser-based ChatGPT controller using Playwright
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
+import re
 import subprocess
 import platform
+import time
+import traceback
 from pathlib import Path
 
 from playwright.async_api import (
@@ -30,6 +35,188 @@ except ImportError:
     from error_recovery import ChatGPTErrorRecovery
 
 logger = logging.getLogger(__name__)
+
+# Turn selectors (FIX-002 live repair, Dec 15, 2026): ChatGPT's web
+# UI dropped the data-message-author-role attributes the Dec 1
+# verification was built on — a live probe of a conversation the
+# seat itself had just created found ZERO [data-message-author-role]
+# elements, so _count_user_turns always returned 0 and no send could
+# ever verify (the seat reported every message as NOT sent while
+# ChatGPT had in fact answered it). The current UI marks a rendered
+# user turn with data-user-message-bubble="true" and an assistant
+# turn with data-conversation-role="assistant". Both generations are
+# matched so the guards work on either markup; the verification
+# DESIGN (new turn + text hash) is unchanged — only its eyes were
+# stale.
+USER_TURN_SELECTOR = '[data-message-author-role="user"], [data-user-message-bubble="true"]'
+# The assistant side needs more care (same live probe): the
+# [data-conversation-role="assistant"] element is only the
+# "ChatGPT said:" label — its inner_text is the label alone, which
+# the prefix cleaner reduces to an empty string and the read path
+# reports as NO response even though the answer is on the page.
+# The answer body lives in the [data-dil-response] wrapper (one
+# per response, full text), with [data-markdown-text-style=
+# "assistant-message"] as its inner fallback. get_last_response
+# tries these in priority order, each as its own locator, so a
+# wrapper and its children never interleave in one result list.
+ASSISTANT_TURN_SELECTORS = (
+    '[data-dil-response]',
+    '[data-markdown-text-style="assistant-message"]',
+    'div[data-message-author-role="assistant"]',
+)
+
+# ---------------------------------------------------------------------------
+# FIX-002 fix pass (Dec 15, 2026): answer-integrity hardening, per the
+# reconciled Package B recommendation in
+# fix-research-open-2026-12-15.md. The design rule running through
+# everything below (Grok's frame, adopted by the panel): ACCEPTANCE
+# REQUIRES POSITIVE EVIDENCE — absence of a signal is never itself
+# a pass. The Dec 15 one-pass fix verified the SEND (a new user turn
+# whose hash matches) and guarded the read against STALE answers; this
+# pass closes the two holes that research found inside that design:
+#   (a) partial extraction — a selector still matches but its scope
+#       shifts, so the read returns a fresh post-send node whose text
+#       is not the answer body (reasoning summary, tool card, error
+#       placeholder); and
+#   (b) verified send != verified model response — the send renders
+#       but the model call fails, and an error/system node matching
+#       the assistant selector is returned as the "answer".
+# The controls are: URL pinning + a positive empty-state element at
+# Layer 1; turn-local binding with an exactly-one node delta at
+# Layer 3; structural acceptance rules on the candidate node; positive
+# completion evidence; and a selector census as EARLY WARNING only
+# (the canary was demoted from main control by all three outside
+# reviewers — a fixture proves a selector still captures known content
+# on a known page, never that a live node is the whole answer).
+
+# Per-generation user-turn selectors. USER_TURN_SELECTOR above is the
+# union used for counting; the census and the generation accounting
+# need the generations SEPARATELY, because a union count cannot say
+# which markup generation is alive — and a silent fall-through to a
+# lower-priority generation is exactly the drift the census exists to
+# catch early.
+USER_TURN_SELECTORS_BY_GENERATION = {
+    "gen1": '[data-message-author-role="user"]',
+    "gen2": '[data-user-message-bubble="true"]',
+}
+
+# Per-generation assistant selectors, in the same priority order as
+# ASSISTANT_TURN_SELECTORS (gen1 is the current markup's answer body).
+ASSISTANT_TURN_SELECTORS_BY_GENERATION = {
+    "gen1": '[data-dil-response]',
+    "gen2": '[data-markdown-text-style="assistant-message"]',
+    "gen3": 'div[data-message-author-role="assistant"]',
+}
+
+# Positive new-chat empty-state elements (Layer 1). "Zero prior turns"
+# is an absence check: if the turn selectors break, an old thread also
+# reads zero turns and passes. The empty state is the fresh chat's own
+# furniture — the greeting heading / suggestion chips that only exist
+# before the first turn — so requiring one of them VISIBLE decouples
+# freshness from the selectors being guarded (Neon's structural gap,
+# Grok's item 2). Any one visible match is the positive signal.
+EMPTY_STATE_SELECTORS = (
+    # Greeting variants seen live (Mint VM probe, Dec 15, 2026):
+    # the empty state shows a personalized, ROTATING greeting h1 —
+    # "Ready when you are.", "Hey, Samuel. Ready to dive in?",
+    # "How can I help, Samuel?" — so exact copy is not a stable
+    # signal and this list is only the fast path. The structural
+    # fallback in _empty_state_present is the durable check.
+    'h1:has-text("Ready when you are")',
+    'h1:has-text("What can I help with")',
+    'h2:has-text("What can I help with")',
+    'h1:has-text("How can I help")',
+    '[data-testid="prompt-suggestion"]',
+)
+
+# Structural turn wrappers, counted independently of any author /
+# response attribute: the census gates its turn warnings on these,
+# because on a genuinely fresh page zero turn-selector matches is the
+# HEALTHY state — only structural turns present in the DOM prove the
+# page holds a conversation the selectors should be seeing.
+STRUCTURAL_TURN_SELECTORS = (
+    '[data-testid^="conversation-turn-"]',
+    'main article',
+)
+
+# The composer, counted by the census: turn counts are only meaningful
+# when a composer exists (gemini-api's anchor), and a chat page with
+# no composer at all is a critical break, not drift.
+COMPOSER_SELECTOR = '#prompt-textarea, div.ProseMirror[contenteditable=true]'
+
+# Block-level prose: an accepted answer node must contain at least one
+# of these. This is the structural invariant that excludes loading
+# placeholders, citation cards, suggestion chips and other chrome that
+# a shifted selector scope might return — a real answer, even a
+# one-word verdict, is rendered inside a paragraph (or list/code/
+# table) element, while chrome fragments are bare text in a div.
+BLOCK_PROSE_SELECTOR = "p, li, pre, table, blockquote, h1, h2, h3, h4, h5, h6"
+
+# Minimum accepted answer length. Deliberately small: the floor's job
+# is only to exclude empty/placeholder fragments ("Thinking…", the
+# bare "ChatGPT said:" label after cleaning) — the block-prose rule
+# and the error exclusion carry the real weight, so a short genuine
+# answer is never failed by length alone.
+MIN_ANSWER_CHARS = 8
+
+# Error / system text patterns (DeepSeek's missed hole, corroborated
+# by Grok): a send can render while the model call fails, and the UI
+# then appends an error or notice node that matches the assistant
+# selector. Such a node must NEVER be accepted as the answer. The
+# patterns are matched against the normalized candidate text: for a
+# SHORT candidate (< 300 chars — an error notice is a standalone
+# fragment) a match anywhere excludes; for a longer candidate only a
+# match at the very start excludes, because a genuine answer may
+# legitimately DISCUSS an error mid-text.
+ERROR_TEXT_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"something went wrong",
+    r"there was an error",
+    r"an error occurred",
+    r"network error",
+    r"failed to generate",
+    r"couldn'?t generate a response",
+    r"you'?ve reached (the|your) (message )?(limit|cap)",
+    r"you have reached (the|your) (message )?(limit|cap)",
+    r"message limit reached",
+    r"usage limit",
+    r"you'?re now using",
+    r"you are now using",
+    r"switched to a smaller model",
+    r"hmm\.\.\.something seems to have gone wrong",
+))
+ERROR_TEXT_SHORT_LIMIT = 300
+
+# Class tokens that mark an error container. Matched as whole tokens
+# (split on non-alphanumerics) so an unrelated class that merely
+# CONTAINS the substring cannot false-fire.
+ERROR_CLASS_TOKENS = {"error", "alert", "error-message", "system-error"}
+
+# The structural canary prompt (census fixture): asks for a reply with
+# several distinct structural elements, because a selector scope that
+# narrows usually drops a marker even when it keeps some prose
+# (DeepSeek's structural canary). What is asserted later is the marker
+# set recorded from the ACTUAL reply at creation time, so an imperfect
+# reply weakens the fixture visibly instead of silently.
+CANARY_PROMPT = (
+    "Canary fixture. Reply with exactly this structure and nothing else: "
+    "a first paragraph containing only the word PONG; a second short "
+    "paragraph of one sentence; a code block containing the word "
+    "canarypong; a markdown table with header A and one row 1; and a "
+    "bullet list with one item: done."
+)
+CANARY_MARKER_SELECTORS = {
+    "code_block": "pre",
+    "table": "table",
+    "list": "ul, ol",
+}
+
+# Census cadence: the status probe runs often, a census needs a page
+# load of the canary thread — 12h between automatic censuses keeps it
+# an early-warning background check, never per-consult overhead
+# (Neon's cadence). Warning codes latch per install for 24h so probes
+# alert on state TRANSITIONS, not on every poll (Hydrogen).
+CENSUS_INTERVAL_S = 12 * 3600
+CENSUS_LATCH_S = 24 * 3600
 
 
 def _panel_user_data_dir() -> Path:
@@ -145,6 +332,41 @@ class ChatGPTBrowserController:
         self.config = Config()
         self.error_recovery: ChatGPTErrorRecovery | None = None
         self.is_cdp_connection = False
+        # FIX-002 (Dec 15, 2026): the read-side hash guard's state.
+        # send_message records the hash of the exact text it sent and
+        # the index of the user turn that text became; get_last_response
+        # refuses to return an answer that does not belong to that turn
+        # (see _verify_submission and get_last_response). None until the
+        # first verified send in this controller's session.
+        self._sent_text_hash: str | None = None
+        self._sent_turn_index: int | None = None
+        # FIX-002 fix pass (Dec 15, 2026): the hardening state.
+        # _pinned_conversation_id — the /c/<id> captured after a
+        # verified send (Layer 1 URL pinning): a later send or read
+        # that finds a DIFFERENT conversation id has drifted (tab
+        # hijack, mid-consult navigation, a reused tab) and must fail
+        # rather than attribute another conversation's answer.
+        self._pinned_conversation_id: str | None = None
+        # _assistant_counts_before — per-generation assistant-node
+        # counts captured immediately before a send. The read-side
+        # delta (post count == pre count + 1, on the active
+        # generation) is what binds the accepted node to THIS send;
+        # without a baseline there is nothing to delta against.
+        self._assistant_counts_before: dict | None = None
+        # _active_generation_before — which markup generation was
+        # active at that baseline; a mid-consult generation flip is a
+        # disagreement between generations and fails the read.
+        self._active_generation_before: str | None = None
+        # _sent_prompt_text — the exact text sent, kept alongside its
+        # hash so the acceptance rules can reject a candidate node
+        # that merely echoes the prompt back.
+        self._sent_prompt_text: str | None = None
+        # _last_verify_outcome — WHY the last _verify_submission
+        # ended: "verified" | "no_new_turn" | "hash_mismatch". The
+        # Layer 2 failure message is built from this so a selector
+        # break is reported as "turn selectors matched nothing"
+        # instead of the misleading "not sent" (item 5).
+        self._last_verify_outcome: str | None = None
 
     async def __aenter__(self):
         await self.launch()
@@ -292,44 +514,100 @@ class ChatGPTBrowserController:
             else:
                 logger.info(f"Already on ChatGPT: {current_url}")
             
+            # FIX-028 (Dec 15, 2026): establish the AUTH state BEFORE
+            # the intro/landing-page handling below. This check used to
+            # run only AFTER the intro branch, so a logged-out landing
+            # page — which renders a teaser composer that looks exactly
+            # like a usable chat box — could sail through the intro
+            # branch and be reported as a ready chat while nobody was
+            # signed in. _needs_login() checks the Log in / Sign up
+            # indicators BEFORE its chat-interface indicators, so
+            # running it first means a teaser composer on a logged-out
+            # page can never masquerade as a usable chat: the login
+            # flow runs (or waits for Samuel's manual sign-in) before
+            # any new-chat handling is attempted.
+            if await self._needs_login():
+                await self._handle_login()
+
             # Ensure we're on the main chat interface, not the intro page
             await asyncio.sleep(1)  # Brief wait for page to load
             try:
                 # Check if we're on intro page by looking for "Introducing" text
                 page_title = await self.page.title()
                 current_url = self.page.url
-                
+
                 if "Introducing" in page_title or current_url == "https://chatgpt.com/" or "/discovery" in current_url:
                     logger.info("On intro/landing page, starting new chat...")
-                    # Don't use /c/new directly as it may fail - use the new chat button instead
+                    # FIX-028 (Dec 15, 2026): the old "Method 1" here
+                    # clicked the "Ask anything" input, filled it with
+                    # "Hello", and pressed Enter — a REAL junk send
+                    # that created a real junk conversation in the
+                    # account history on every such launch, purely to
+                    # force a chat into existence. That path is
+                    # DELETED. It predated the FIX-002 Layer-1 repair,
+                    # whose _new_chat_impl docstring states the settled
+                    # rule: the base page's composer IS the new chat,
+                    # and a message sent merely to create one
+                    # contaminates the conversation. So the intro
+                    # branch now delegates to the verified new_chat()
+                    # path, which proves the fresh state (no /c/<id>
+                    # in the URL, zero user turns, visible composer,
+                    # visible empty-state element) WITHOUT sending
+                    # anything. Caller audit (fix research, Dec 15,
+                    # 2026): no caller depends on launch() materialising
+                    # a /c/<id> URL or a conversation — server.py
+                    # returns a constant string from launch, status
+                    # reads no URL, and ensure_canary_thread performs
+                    # its own new_chat — so removing the junk send
+                    # cannot strand a caller waiting for a thread.
                     try:
-                        # Method 1: Click the "Ask anything" input to start a chat
-                        ask_input = self.page.locator('input[placeholder*="Ask"]').first
-                        if await ask_input.count() > 0:
-                            await ask_input.click()
-                            await ask_input.fill("Hello")
-                            await ask_input.press("Enter")
-                            await asyncio.sleep(3)
-                            logger.info("Started chat via input field")
-                        else:
-                            # Method 2: Try the New chat button in sidebar
-                            await self.new_chat()
+                        await self.new_chat()
                     except Exception as e:
-                        logger.warning(f"Could not start new chat: {e}")
-                        # Fallback: Just navigate to base URL
-                        await self.page.goto("https://chatgpt.com", wait_until="networkidle", timeout=30000)
-                    
+                        logger.warning(f"Intro page: verified new_chat failed: {e}")
+                        # Fallback 1 (FIX-028): navigate to the base
+                        # URL — the same remedy _new_chat_impl itself
+                        # uses when the New chat button is unusable.
+                        # The base page's composer is the fresh chat,
+                        # so landing there restores exactly the state
+                        # new_chat() verifies, still without sending.
+                        try:
+                            await self.page.goto("https://chatgpt.com", wait_until="networkidle", timeout=30000)
+                        except Exception as goto_e:
+                            logger.warning(f"Intro page: base-URL fallback failed: {goto_e}")
+                        # Fallback 2 (FIX-028): a CONDITIONAL New
+                        # chat click — only when a New chat control is
+                        # actually present and visible. Conditional
+                        # matters: clicking a guessed/absent control
+                        # would either raise noise or, worse, hit
+                        # unrelated UI; and unlike the deleted Method
+                        # 1 this click sends nothing, so it can never
+                        # create a conversation on its own.
+                        try:
+                            for selector in (
+                                '[data-testid="create-new-chat-button"]',
+                                'button:has-text("New chat")',
+                                '[data-testid="new-chat-button"]',
+                            ):
+                                element = self.page.locator(selector).first
+                                if await element.count() > 0 and await element.is_visible():
+                                    await element.click()
+                                    logger.info("Intro page: used the New chat button fallback")
+                                    break
+                        except Exception as click_e:
+                            logger.warning(f"Intro page: New chat button fallback failed: {click_e}")
+
                 # Close sidebar if it's open to prevent blocking interactions
                 if await self.is_sidebar_open():
                     logger.info("Closing sidebar to prevent UI blocking...")
                     await self.toggle_sidebar(open=False)
-                    
-            except Exception as e:
-                logger.debug(f"Could not check/navigate from intro page: {e}")
 
-            # Check if login is needed
-            if await self._needs_login():
-                await self._handle_login()
+            except Exception as e:
+                # FIX-028: this was logger.debug, which is why the
+                # junk-send branch stayed invisible for so long — a
+                # failed intro-page handling at debug level leaves no
+                # trace in normal logs. Warning, so a launch that
+                # could not establish a verified fresh chat is LOUD.
+                logger.warning(f"Could not check/navigate from intro page: {e}")
 
             logger.info("Browser launched successfully")
 
@@ -339,6 +617,16 @@ class ChatGPTBrowserController:
 
         except Exception as e:
             logger.error(f"Failed to launch browser: {e}")
+            # FIX-010 instrumentation (Dec 15, 2026): log the FULL
+            # traceback, not just the exception string. The panel's
+            # contention research spent a round debating the causal
+            # chain behind a launch-path error ("sync API inside the
+            # asyncio loop") precisely because every layer had
+            # stringified its exceptions and no stack survived. A
+            # launch failure's traceback is the proof artifact: it
+            # names the exact call chain, so the next incident is
+            # diagnosed from the record instead of re-litigated.
+            logger.error("launch failure traceback:\n" + traceback.format_exc())
             await self.close()
 
             # For critical browser launch failures, don't retry automatically
@@ -667,85 +955,102 @@ class ChatGPTBrowserController:
             raise
 
     async def _new_chat_impl(self) -> str:
-        """Implementation of new chat logic"""
-        # Check if we're on landing page
-        current_url = self.page.url
-        
-        # If on landing page or /c/new fails, start chat by typing
-        if current_url == "https://chatgpt.com/" or "/discovery" in current_url:
-            try:
-                # Look for the "Ask anything" input field on landing page
-                ask_input = self.page.locator('input[placeholder*="Ask"]').first
-                if await ask_input.count() > 0:
-                    logger.info("Starting chat from landing page input")
-                    await ask_input.click()
-                    await ask_input.fill("Hi")
-                    await ask_input.press("Enter")
-                    await asyncio.sleep(3)
-                    return "new"
-            except Exception as e:
-                logger.debug(f"Could not use landing page input: {e}")
-        
-        # Try new chat button (but avoid /c/new which may fail)
-        new_chat_selectors = [
-            '[data-testid="create-new-chat-button"]',
-            'button:has-text("New chat")',
-            '[data-testid="new-chat-button"]',
-        ]
+        """Implementation of new chat logic.
+
+        FIX-002, layer 1 (Dec 15, 2026): a new chat is only reported
+        once it is VERIFIED — the page must show an empty conversation
+        (zero user turns), a visible composer, and a URL that no
+        longer carries the previous conversation's id. The fix pass
+        the same day strengthened the verification to positive
+        evidence: the URL must carry no conversation id at all and a
+        new-chat empty-state element must be visible (see the
+        verification loop below for why absences are not proof). The pre-fix
+        version clicked a button (or, on the landing page, sent a junk
+        "Hi"/"Hello" message to force a chat into existence) and
+        reported success unconditionally, so a consult could believe
+        it had a fresh chat while it was still typing into the
+        previous one. The junk-message paths are gone: the base
+        page's composer IS the new chat, and a message sent merely to
+        create one would contaminate the very conversation the caller
+        is trying to keep clean. An unverifiable new chat raises, so
+        the ask fails honestly instead of contaminating a consult."""
+        previous_url = self.page.url
+        previous_conv = None
+        if "/c/" in previous_url:
+            previous_conv = previous_url.split("/c/", 1)[1].split("?")[0].split("#")[0]
 
         clicked = False
-        for selector in new_chat_selectors:
+        if previous_conv is not None:
+            # Only click when there is a conversation to leave; on the
+            # base page the current state may already BE a fresh chat,
+            # which the verification below will confirm.
+            new_chat_selectors = [
+                '[data-testid="create-new-chat-button"]',
+                'button:has-text("New chat")',
+                '[data-testid="new-chat-button"]',
+            ]
+            for selector in new_chat_selectors:
+                try:
+                    element = self.page.locator(selector).first
+                    if await element.count() > 0 and await element.is_visible():
+                        await element.click(force=True)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if not clicked:
+                logger.info("New chat button not usable; navigating to the base URL")
+                await self.page.goto("https://chatgpt.com/", wait_until="domcontentloaded")
+
+        # Verify the fresh state (see the docstring): poll briefly,
+        # because the SPA route change and the conversation unload
+        # are not instantaneous after the click/navigation.
+        #
+        # FIX-002 fix pass (Layer 1): the fresh state now requires
+        # POSITIVE evidence, not just absences. The pre-pass check —
+        # left the previous conversation, zero user turns, composer
+        # present — reads an old thread as fresh when the turn
+        # selectors break (zero turns is what a broken selector
+        # reports on ANY page). So the URL must carry NO conversation
+        # id at all (the fresh-chat route, decoupled from the
+        # selectors entirely) AND a new-chat empty-state element must
+        # be visible (the greeting/suggestion furniture that exists
+        # only before the first turn). Either one missing means
+        # freshness is not proven, and an unproven new chat raises.
+        deadline = asyncio.get_event_loop().time() + 6.0
+        while True:
             try:
-                element = self.page.locator(selector).first
-                if await element.count() > 0 and await element.is_visible():
-                    await element.click(force=True)
-                    clicked = True
-                    await asyncio.sleep(2)
-                    break
+                url_now = self.page.url
+                fresh_route = self._conversation_id_from_url(url_now) is None
+                turns = await self._count_user_turns()
+                composer = self.page.locator(COMPOSER_SELECTOR).first
+                composer_ready = await composer.count() > 0 and await composer.is_visible()
+                empty_state = await self._empty_state_present()
+                if fresh_route and turns == 0 and composer_ready and empty_state:
+                    # A verified fresh chat also clears the read-side
+                    # guard's record: there is no sent turn in THIS
+                    # conversation for a later read to be checked
+                    # against. The conversation pin and the node
+                    # baseline clear with it — both describe the
+                    # conversation just left.
+                    self._sent_text_hash = None
+                    self._sent_turn_index = None
+                    self._sent_prompt_text = None
+                    self._pinned_conversation_id = None
+                    self._assistant_counts_before = None
+                    self._active_generation_before = None
+                    return "New chat started"
             except Exception:
-                continue
+                pass
+            if asyncio.get_event_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.3)
 
-        if not clicked:
-            # Fallback: navigate to base and start typing
-            logger.info("Using fallback - navigating to base URL")
-            await self.page.goto("https://chatgpt.com/", wait_until="networkidle")
-            await asyncio.sleep(2)
-            
-            # Try to start a chat
-            try:
-                textarea = self.page.locator("#prompt-textarea, div.ProseMirror[contenteditable=true]").first
-                if await textarea.count() > 0:
-                    await textarea.click()
-                    await textarea.fill("Hello")
-                    await textarea.press("Enter")
-                    await asyncio.sleep(3)
-                    return "new"
-            except:
-                # Last resort - use Ask input
-                ask_input = self.page.locator('input[placeholder*="Ask"]').first
-                if await ask_input.count() > 0:
-                    await ask_input.click()
-                    await ask_input.fill("Hello")
-                    await ask_input.press("Enter")
-                    await asyncio.sleep(3)
-                    return "new"
-
-        # Wait for input to be ready (if we clicked new chat button)
-        try:
-            await self.page.wait_for_selector("#prompt-textarea, div.ProseMirror[contenteditable=true]", state="visible", timeout=5000)
-        except:
-            pass
-        
-        # Wait for any animations to complete
-        # Selector-based wait (utility world) - wait_for_function is blocked by
-        # ChatGPT's CSP in some sessions; this wait is cosmetic and non-fatal.
-        # (AI panel fix, Dec 1 2026)
-        try:
-            await self.page.locator("body:not(.loading)").wait_for(timeout=5000)
-        except Exception:
-            pass
-        
-        return "New chat started"
+        raise RuntimeError(
+            "New chat could not be verified (the page still shows the previous "
+            "conversation or no empty composer) - refusing to send into an "
+            "unverified conversation"
+        )
 
     async def send_message(self, message: str, enable_web_search: bool = False, enable_deep_thinking: bool = False) -> str:
         """Send a message to ChatGPT with optional web search or deep thinking
@@ -760,6 +1065,17 @@ class ChatGPTBrowserController:
         """
         if not self.page:
             await self.launch()
+
+        # FIX-002 fix pass (Layer 1 pinning): if a previous send in
+        # this session pinned a conversation and the page has since
+        # drifted to a different one, refuse — typing this prompt
+        # into another conversation would contaminate it AND set up
+        # its answer to be certified as ours by the read guard.
+        if self._pinned_conversation_id is not None and not await self._check_conversation_pin():
+            raise RuntimeError(
+                "Refusing to send: the page has drifted from the pinned "
+                f"conversation ({self._pinned_conversation_id}) - a send "
+                "here would land in a different conversation")
 
         try:
             # Modify message based on flags
@@ -789,12 +1105,14 @@ class ChatGPTBrowserController:
             ]
 
             user_turns_before = await self._count_user_turns()
+            await self._capture_assistant_baseline()
 
             for selector in send_selectors:
                 try:
                     button = self.page.locator(selector).first
                     if await button.count() > 0 and await button.is_visible() and await button.is_enabled():
-                        if await self._click_and_verify(button, user_turns_before, textarea):
+                        if await self._click_and_verify(button, user_turns_before, textarea, expected_text=modified_message):
+                            await self._after_verified_send(modified_message, user_turns_before)
                             return "Message sent"
                 except Exception:
                     continue
@@ -803,13 +1121,11 @@ class ChatGPTBrowserController:
             # verifies; Enter does not submit in the mobile composer, and an
             # unverified Enter must never be reported as a successful send.
             await textarea.press("Enter")
-            if await self._verify_submission(user_turns_before, textarea):
+            if await self._verify_submission(user_turns_before, textarea, expected_text=modified_message):
+                await self._after_verified_send(modified_message, user_turns_before)
                 return "Message sent (via Enter)"
 
-            raise RuntimeError(
-                "Message submission could not be verified (no new user turn, "
-                "composer not cleared) - the message was NOT sent"
-            )
+            raise RuntimeError(self._submission_failure_message())
 
         except Exception as e:
             # Try error recovery if available
@@ -834,67 +1150,891 @@ class ChatGPTBrowserController:
                         ]
 
                         user_turns_before = await self._count_user_turns()
+                        await self._capture_assistant_baseline()
 
                         for selector in send_selectors:
                             send_button = self.page.locator(selector).first
                             if await send_button.count() > 0 and await send_button.is_visible() and await send_button.is_enabled():
-                                if await self._click_and_verify(send_button, user_turns_before, textarea):
+                                if await self._click_and_verify(send_button, user_turns_before, textarea, expected_text=message):
+                                    await self._after_verified_send(message, user_turns_before)
                                     return "Message sent"
 
                         # Fallback: press Enter (verified - see primary path)
                         await textarea.press("Enter")
-                        if await self._verify_submission(user_turns_before, textarea):
+                        if await self._verify_submission(user_turns_before, textarea, expected_text=message):
+                            await self._after_verified_send(message, user_turns_before)
                             return "Message sent (via Enter)"
 
                         raise RuntimeError(
-                            "Message submission could not be verified after "
-                            "recovery - the message was NOT sent"
-                        )
+                            self._submission_failure_message("after recovery"))
                     except Exception as retry_error:
                         logger.error(f"Failed to send message after recovery: {retry_error}")
                         raise retry_error
 
             logger.error(f"Failed to send message: {e}")
+            # FIX-010 instrumentation (Dec 15, 2026): as in launch()
+            # above — a send failure's traceback is kept in the log
+            # so a submission-path defect is provable from the
+            # record (the FIX-002 stale-answer family was diagnosed
+            # from strings alone for two rounds).
+            logger.error("send failure traceback:\n" + traceback.format_exc())
             raise
 
     async def _count_user_turns(self) -> int:
         """Count user message turns currently in the conversation (selector-based)."""
         try:
-            return await self.page.locator('[data-message-author-role="user"]').count()
+            return await self.page.locator(USER_TURN_SELECTOR).count()
         except Exception:
             return 0
 
-    async def _verify_submission(self, user_turns_before: int, textarea, timeout_ms: int = 5000) -> bool:
-        """Verify that a send actually submitted (AI panel fix, Dec 1 2026).
+    def _record_verified_send(self, sent_text: str, user_turns_before: int):
+        """Record a VERIFIED send for the read-side hash guard
+        (FIX-002, layer 3): the text's hash and the index the new
+        user turn occupies (the count from before the send — the new
+        turn is appended at exactly that position). Only a send that
+        passed _verify_submission may call this; recording an
+        unverified send would let the read guard certify an answer
+        to a question that was never posted."""
+        self._sent_text_hash = self._text_hash(sent_text)
+        self._sent_turn_index = user_turns_before
+        # The prompt text itself rides along (not just its hash): the
+        # acceptance rules compare the candidate node against it to
+        # reject a node that merely echoes the prompt back.
+        self._sent_prompt_text = sent_text
 
-        Primary signal: a new user-message element appeared in the conversation.
-        Secondary signal: the composer content cleared. Polls briefly to let the
-        UI update. Selector/locator based only - no page eval (CSP-safe).
-        Returns False when neither signal appears in time, so callers must not
-        report an unverified send as successful.
+    async def _after_verified_send(self, sent_text: str, user_turns_before: int):
+        """Everything that must happen once a send verifies: record
+        it for the read guard, then pin the conversation id (Layer 1)
+        so later sends and reads can prove they are still in the
+        conversation the send created."""
+        self._record_verified_send(sent_text, user_turns_before)
+        await self._pin_conversation_id()
+
+    def _submission_failure_message(self, context: str = "") -> str:
+        """The Layer 2 failure text, built from the recorded verify
+        outcome (item 5): when the turn selectors matched nothing,
+        the message SAYS SO — "turn selectors matched nothing" —
+        instead of the old blanket "not sent", which during the
+        Dec 15 live repair sent the diagnosis toward the send path
+        when the selectors were the break. A hash mismatch (a new
+        turn appeared, but not ours) keeps its own distinct text."""
+        where = f" {context}" if context else ""
+        if self._last_verify_outcome == "hash_mismatch":
+            return (f"Message submission could not be verified{where} "
+                    "(a new user turn appeared, but its text does not match "
+                    "the sent text) - the message was NOT sent")
+        return (f"Message submission could not be verified{where} "
+                "(turn selectors matched nothing - no new user turn "
+                "appeared after the send) - the message was NOT sent")
+
+    # -- FIX-002 fix pass helpers (Dec 15, 2026) -------------------------
+    # Everything below in this block exists to give the guards POSITIVE
+    # evidence to accept on, per the design rule at the constants: a
+    # missing element, a vanished button, or a zero count is treated
+    # as "not proven", never as a pass.
+
+    @staticmethod
+    def _conversation_id_from_url(url: str | None) -> str | None:
+        """The /c/<id> conversation id in a ChatGPT URL, or None.
+
+        The id shape is matched (uuid-ish, >= 8 hex/dash chars) rather
+        than any /c/ segment, so odd non-conversation paths cannot be
+        mistaken for a conversation — pinning to a non-id would make
+        every later comparison meaningless."""
+        if not url:
+            return None
+        match = re.search(r"/c/([0-9a-fA-F-]{8,})", url)
+        return match.group(1) if match else None
+
+    async def _assistant_generation_counts(self) -> dict:
+        """Assistant-node count per markup generation.
+
+        The generations are counted SEPARATELY (never as the priority
+        union) because the accounting rules are about agreement
+        between generations: a union count would hide a generation
+        silently taking over or double-matching."""
+        counts = {}
+        for generation, selector in ASSISTANT_TURN_SELECTORS_BY_GENERATION.items():
+            try:
+                counts[generation] = await self.page.locator(selector).count()
+            except Exception:
+                counts[generation] = 0
+        return counts
+
+    @staticmethod
+    def _active_generation(counts: dict) -> str | None:
+        """The highest-priority generation with at least one match —
+        the generation the read path would actually use. None when no
+        generation matches anything."""
+        for generation in ASSISTANT_TURN_SELECTORS_BY_GENERATION:
+            if counts.get(generation, 0) > 0:
+                return generation
+        return None
+
+    async def _capture_assistant_baseline(self) -> None:
+        """Record the pre-send assistant-node baseline for the delta.
+
+        Called at the same moment send_message captures the user-turn
+        count: the read-side binding (exactly one new node) is only
+        meaningful against a baseline taken BEFORE the send — a
+        baseline taken after would certify nodes that were already
+        there."""
+        self._assistant_counts_before = await self._assistant_generation_counts()
+        self._active_generation_before = self._active_generation(self._assistant_counts_before)
+
+    async def _pin_conversation_id(self, timeout_s: float = 3.0) -> None:
+        """Pin the conversation id after a verified send (Layer 1).
+
+        The /c/<id> only exists once the first prompt persists, so
+        this polls briefly for the SPA navigation to land. If no id
+        appears (a build that never puts the id in the URL), the pin
+        stays unset and the first guarded read pins it there instead —
+        pinning is skipped, never faked."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            conv_id = self._conversation_id_from_url(self.page.url)
+            if conv_id:
+                self._pinned_conversation_id = conv_id
+                return
+            if time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(0.25)
+
+    async def _check_conversation_pin(self) -> bool:
+        """True when the current page is the pinned conversation.
+
+        A mismatch means the tab drifted — hijack, a mid-consult
+        navigation, a reused tab — and any answer read here would
+        belong to another conversation. When no pin exists yet, the
+        current id (if any) BECOMES the pin: the first guarded read
+        after a send is the pin's fallback capture point."""
+        current = self._conversation_id_from_url(self.page.url)
+        if self._pinned_conversation_id is None:
+            if current:
+                self._pinned_conversation_id = current
+            return True
+        if current != self._pinned_conversation_id:
+            logger.error(
+                "conversation pin: page is on conversation "
+                f"{current!r}, pinned is {self._pinned_conversation_id!r} — "
+                "the tab drifted; refusing to proceed")
+            return False
+        return True
+
+    async def _empty_state_present(self) -> bool:
+        """True when a positive new-chat empty-state element is visible.
+
+        This is Layer 1's positive freshness signal: the greeting /
+        suggestion furniture exists only before the first turn, so
+        its presence proves freshness independently of the turn
+        selectors (whose breakage is the threat being guarded).
+
+        Two tiers, because the greeting COPY is personalized and
+        rotates between loads (three variants seen in one evening's
+        probes): the known-copy selectors are the fast path, and the
+        structural fallback accepts any VISIBLE h1 with non-empty
+        text — live probes show conversation pages carry no h1 at
+        all, while the fresh page's greeting is one, so a visible
+        text-bearing h1 is positive empty-state evidence that does
+        not depend on the greeting's wording."""
+        for selector in EMPTY_STATE_SELECTORS:
+            try:
+                element = self.page.locator(selector).first
+                if await element.count() > 0 and await element.is_visible():
+                    return True
+            except Exception:
+                continue
+        try:
+            headings = self.page.locator("h1")
+            for i in range(await headings.count()):
+                heading = headings.nth(i)
+                if await heading.is_visible() and (await heading.inner_text(timeout=1000)).strip():
+                    return True
+        except Exception:
+            pass
+        return False
+
+    async def _is_error_node(self, node) -> bool:
+        """True when a candidate node carries error/system markers.
+
+        role="alert" is how the UI marks its own error regions, and an
+        error class token marks its error containers; either one
+        disqualifies the node as an answer REGARDLESS of its text,
+        because a failed model call's notice can otherwise read like
+        prose. Checked on attributes, not text, so a genuine answer
+        that discusses errors is never excluded by this test."""
+        try:
+            role = await node.get_attribute("role")
+            if role and role.strip().lower() == "alert":
+                return True
+        except Exception:
+            pass
+        try:
+            classes = await node.get_attribute("class")
+            if classes:
+                tokens = {t for t in re.split(r"[^a-z0-9-]+", classes.lower()) if t}
+                if tokens & ERROR_CLASS_TOKENS:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _text_is_error_notice(text: str) -> bool:
+        """True when the candidate TEXT is an error/notice, per the
+        pattern rules at ERROR_TEXT_PATTERNS: anywhere-match for
+        short candidates, start-anchored for long ones (a real answer
+        may discuss an error; an error notice IS the whole text)."""
+        normalized = " ".join((text or "").split())
+        if not normalized:
+            return False
+        if len(normalized) < ERROR_TEXT_SHORT_LIMIT:
+            return any(p.search(normalized) for p in ERROR_TEXT_PATTERNS)
+        return any(p.match(normalized) for p in ERROR_TEXT_PATTERNS)
+
+    async def _acceptance_check(self, node, cleaned_text: str) -> tuple[bool, str]:
+        """The structural acceptance rules for a candidate answer node
+        (recommendation 3). Returns (accepted, reason).
+
+        Every rule fails CLOSED and every rejection names its rule,
+        so a refused read is diagnosable from the log instead of
+        looking like a generic no-answer. The rules are structural —
+        length floor, block prose, not-the-prompt, no error markers —
+        because the hole they close is a node that is fresh and
+        post-send but is not the answer body; content judgments
+        (does it ANSWER the question) are deliberately not attempted
+        here."""
+        if await self._is_error_node(node):
+            return False, "node carries error/system markers (role=alert or error class)"
+        if not cleaned_text or len(cleaned_text) < MIN_ANSWER_CHARS:
+            return False, f"text below the minimum length ({len(cleaned_text or '')} < {MIN_ANSWER_CHARS} chars)"
+        if self._sent_text_hash is not None and self._text_hash(cleaned_text) == self._sent_text_hash:
+            return False, "node text is identical to the sent prompt (an echo, not an answer)"
+        if self._text_is_error_notice(cleaned_text):
+            return False, "node text matches an error/notice pattern"
+        try:
+            prose = await node.locator(BLOCK_PROSE_SELECTOR).count()
+        except Exception:
+            prose = 0
+        if prose == 0:
+            return False, "node contains no block-level prose element (chrome/placeholder shape)"
+        return True, "accepted"
+
+    async def _bound_answer_node(self):
+        """Resolve the ONE assistant node bound to the verified send
+        (recommendation 2 — the main anti-extraction control).
+
+        Returns (node_locator, generation, status, reason) where
+        status is "ok", "pending" (no answer node yet — the caller
+        keeps waiting) or "fail" (a binding rule was violated — the
+        caller must not read). The binding has three parts, each
+        closing a distinct escape:
+          - generation accounting: the active generation must be the
+            same as at the pre-send baseline (when a baseline active
+            generation existed), and no lower-priority generation may
+            match MORE nodes than the active one — generations that
+            disagree about the node set mean the markup is in a
+            transitional/unknown state and any pick would be a guess;
+          - the exactly-one delta: the active generation's count must
+            be exactly baseline + 1. Zero means no answer node yet
+            (caller keeps waiting); more than one means comparisons /
+            regenerations appended siblings and picking one would be
+            arbitrary — fail, never pick;
+          - DOM order: the node at index (baseline count) must FOLLOW
+            the verified user turn in the document — the delta alone
+            proves newness, the order proves it belongs to this turn
+            and not to a node inserted elsewhere in the thread.
         """
+        if self._assistant_counts_before is None or self._sent_turn_index is None:
+            return None, None, "fail", "no pre-send baseline on record"
+        counts = await self._assistant_generation_counts()
+        active = self._active_generation(counts)
+        if active is None:
+            return None, None, "pending", "no assistant selector generation matches anything yet"
+        if self._active_generation_before is not None and active != self._active_generation_before:
+            return None, None, "fail", (f"markup generation flipped mid-consult "
+                                        f"({self._active_generation_before} -> {active})")
+        for generation, count in counts.items():
+            if generation != active and count > counts[active]:
+                return None, None, "fail", (f"generation {generation} matches {count} nodes, more than "
+                                            f"the active generation {active} ({counts[active]}) — "
+                                            "generations disagree about the node set")
+        delta = counts[active] - self._assistant_counts_before.get(active, 0)
+        if delta == 0:
+            return None, active, "pending", "no new assistant node yet"
+        if delta != 1:
+            return None, active, "fail", f"expected exactly one new assistant node, found {delta}"
+        node = self.page.locator(ASSISTANT_TURN_SELECTORS_BY_GENERATION[active]).nth(
+            self._assistant_counts_before.get(active, 0))
+        # DOM-order proof: the bound node must come after the verified
+        # user turn. If the order cannot be established, fail closed —
+        # an unverifiable binding is not a binding.
+        try:
+            user_turns = self.page.locator(USER_TURN_SELECTOR)
+            user_handle = await user_turns.nth(self._sent_turn_index).element_handle()
+            node_handle = await node.element_handle()
+            if user_handle is None or node_handle is None:
+                return None, active, "fail", "could not obtain element handles for the DOM-order check"
+            position = await node_handle.evaluate(
+                "(el, other) => el.compareDocumentPosition(other)", user_handle)
+            # DOCUMENT_POSITION_PRECEDING (2) on the ARGUMENT means the
+            # user turn precedes the answer node — the required order.
+            if not (position & 2):
+                return None, active, "fail", "the new assistant node does not follow the verified user turn in the DOM"
+        except Exception as exc:
+            return None, active, "fail", f"DOM-order check could not run ({exc})"
+        return node, active, "ok", "bound"
+
+    async def _turn_container_handle(self, node):
+        """The structural turn wrapper containing a node, or None.
+
+        The container is what the Copy button and the ratio check are
+        scoped to: the answer node's own subtree excludes the action
+        row and any sibling blocks, the whole page includes other
+        turns — the turn wrapper is the unit the UI itself groups one
+        answer into."""
+        try:
+            handle = await node.element_handle()
+            if handle is None:
+                return None
+            return await handle.query_selector(
+                'xpath=ancestor::*[starts-with(@data-testid, "conversation-turn-") '
+                'or self::article][1]')
+        except Exception:
+            return None
+
+    async def _node_text_stable(self, node, samples: int = 3, interval_s: float = 1.5) -> bool:
+        """True when the node's text is identical across `samples`
+        reads spaced `interval_s` apart (and non-empty).
+
+        This is the positive completion evidence that replaces "the
+        stop button is gone": a renamed stop button made the old
+        signal read complete on a mid-stream node, while text that
+        has stopped changing across several seconds is evidence about
+        the ANSWER ITSELF, not about a control that may not exist."""
+        last = None
+        for i in range(samples):
+            try:
+                text = await node.inner_text(timeout=2000)
+            except Exception:
+                return False
+            text = (text or "").strip()
+            if not text:
+                return False
+            if last is not None and text != last:
+                return False
+            last = text
+            if i < samples - 1:
+                await asyncio.sleep(interval_s)
+        return True
+
+    async def _completion_evidence(self, node) -> bool:
+        """Positive evidence that generation has COMPLETED for the
+        bound node: the turn's action buttons are present (Copy /
+        feedback — the UI only renders them on a finished message),
+        or the node's text is stable across several seconds. The
+        absence of the stop button is NEVER consulted: absence is
+        not evidence (Grok's streaming-completion hole)."""
+        container = await self._turn_container_handle(node)
+        scopes = []
+        if container is not None:
+            scopes.append(container)
+        try:
+            node_handle = await node.element_handle()
+            if node_handle is not None:
+                scopes.append(node_handle)
+        except Exception:
+            pass
+        for scope in scopes:
+            for selector in ('button[aria-label="Copy"]',
+                             'button[aria-label="Good response"]',
+                             'button[aria-label="Read aloud"]'):
+                try:
+                    button = await scope.query_selector(selector)
+                    if button is not None and await button.is_visible():
+                        return True
+                except Exception:
+                    continue
+        return await self._node_text_stable(node)
+
+    async def _container_ratio_check(self, node, extracted_text: str) -> None:
+        """Per-consult scope-narrowing warning (Grok): compare the
+        extracted text against the WHOLE turn container's text. A
+        small extract fraction with substantial text sitting outside
+        the extract means the selector captured only part of the
+        turn on THIS consult — the exact shape the canary cannot see
+        between probes. Warning only: citation blocks and sibling
+        furniture legitimately live outside the answer node, so this
+        flags for the log, never gates the read."""
+        try:
+            container = await self._turn_container_handle(node)
+            if container is None:
+                return
+            container_text = (await container.inner_text()) or ""
+            if not container_text:
+                return
+            ratio = len(extracted_text) / max(1, len(container_text))
+            outside = len(container_text) - len(extracted_text)
+            if ratio < 0.6 and outside > 120:
+                logger.warning(
+                    "container-ratio check: extracted text is "
+                    f"{ratio:.0%} of the turn container ({outside} chars outside "
+                    "the extract) — possible selector scope narrowing on this consult")
+        except Exception:
+            pass
+
+    async def _copy_cross_check(self, node, extracted_text: str) -> None:
+        """Per-consult Copy-button cross-check (Grok): the message's
+        own Copy button yields the app's full answer text regardless
+        of DOM layout, so a disagreement with the DOM extract flags a
+        scope problem. SECOND OPINION ONLY — the button's stability
+        is unproven and clipboard access can fail for environmental
+        reasons, so every failure here logs and moves on; it never
+        gates the read."""
+        try:
+            container = await self._turn_container_handle(node)
+            if container is None:
+                return
+            button = await container.query_selector('button[aria-label="Copy"]')
+            if button is None:
+                return
+            await button.click()
+            await asyncio.sleep(0.3)
+            copied = await self.page.evaluate("() => navigator.clipboard.readText()")
+            if not copied:
+                return
+            if self._text_hash(copied) != self._text_hash(extracted_text):
+                logger.warning(
+                    "copy cross-check: the Copy button's text disagrees with the "
+                    "DOM extract — possible selector scope problem on this consult")
+        except Exception as exc:
+            logger.debug(f"copy cross-check unavailable ({exc})")
+
+    def _log_consult_telemetry(self, generation: str, counts: dict, note: str = "") -> None:
+        """One structured census line per guarded read (Neon's
+        passive per-consult telemetry): which generation produced
+        the read and what every generation counted. A drift toward a
+        fallback generation shows up in these lines between probes,
+        instead of being discovered at the next failure."""
+        logger.info(
+            "markup telemetry: read_generation=%s counts=%s %s",
+            generation,
+            {g: counts.get(g, 0) for g in ASSISTANT_TURN_SELECTORS_BY_GENERATION},
+            note)
+
+    # -- selector census (early warning only; recommendation 4) -----
+    # The census exists to notice markup drift BETWEEN consults. It
+    # is deliberately not a control: the live-consult gates are the
+    # binding and acceptance rules above, because a fixture can prove
+    # a selector still captures known content on a known page but
+    # never that a live node is the whole answer (the outside
+    # reviewers' unanimous demotion of the canary).
+
+    def _census_state_path(self) -> Path:
+        """Where this install's census state lives. The baseline, the
+        warning latches and the canary fixture all describe THIS
+        install's browser and account, so the state file sits in the
+        server's own session dir (install-local; SESSION_DIR is
+        env-overridable)."""
+        return Path(self.config.SESSION_DIR) / "markup_census.json"
+
+    def _load_census_state(self) -> dict:
+        try:
+            return json.loads(self._census_state_path().read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save_census_state(self, state: dict) -> None:
+        try:
+            path = self._census_state_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning(f"markup census: could not save state ({exc})")
+
+    async def _run_selector_census(self) -> dict:
+        """Measure the census on the current page: per-generation
+        counts for both roles (never just the union — the union
+        cannot say WHICH generation is alive), structural turns, and
+        the composer."""
+        counts: dict = {"user": {}, "assistant": {}, "structural": 0, "composer": 0}
+        for generation, selector in USER_TURN_SELECTORS_BY_GENERATION.items():
+            try:
+                counts["user"][generation] = await self.page.locator(selector).count()
+            except Exception:
+                counts["user"][generation] = 0
+        counts["assistant"] = await self._assistant_generation_counts()
+        structural = 0
+        for selector in STRUCTURAL_TURN_SELECTORS:
+            try:
+                structural = max(structural, await self.page.locator(selector).count())
+            except Exception:
+                continue
+        counts["structural"] = structural
+        try:
+            counts["composer"] = await self.page.locator(COMPOSER_SELECTOR).count()
+        except Exception:
+            counts["composer"] = 0
+        counts["active_user_generation"] = next(
+            (g for g in USER_TURN_SELECTORS_BY_GENERATION if counts["user"].get(g, 0) > 0), None)
+        counts["active_assistant_generation"] = self._active_generation(counts["assistant"])
+        return counts
+
+    @staticmethod
+    def _census_warnings(counts: dict, *, fixture_page: bool) -> list:
+        """Map a census to the named warning codes (Hydrogen's set).
+
+        Turn warnings are GATED on structural turns (or the canary
+        fixture page, which is guaranteed to hold a conversation):
+        on a genuinely fresh page, zero turn matches is the healthy
+        state, and an ungated census would cry wolf on every new
+        chat."""
+        codes = []
+        gated = fixture_page or counts["structural"] >= 2
+        if gated:
+            if counts["active_user_generation"] is None:
+                codes.append("WARN_MARKUP_UNKNOWN")  # user role: structural turns exist, no generation matches
+            if counts["active_assistant_generation"] is None:
+                if "WARN_MARKUP_UNKNOWN" not in codes:
+                    codes.append("WARN_MARKUP_UNKNOWN")  # assistant role likewise
+            else:
+                if counts["active_assistant_generation"] != "gen1":
+                    # Consults still work on the fallback generation —
+                    # this is the deprecation advance notice, not a
+                    # failure.
+                    codes.append("WARN_MARKUP_FALLBACK")
+                if counts["structural"] > 0 and counts["assistant"][counts["active_assistant_generation"]] > counts["structural"]:
+                    # More assistant matches than turn wrappers: one
+                    # turn is matching as several blocks — the
+                    # multi-block split that feeds partial extraction.
+                    codes.append("WARN_MARKUP_CARDINALITY")
+            if counts["active_user_generation"] == "gen2":
+                if "WARN_MARKUP_FALLBACK" not in codes:
+                    codes.append("WARN_MARKUP_FALLBACK")
+        if counts["composer"] == 0:
+            # The composer is the census's anchor: without it the
+            # turn counts mean nothing at all.
+            codes.append("CRIT_COMPOSER_MISSING")
+        return codes
+
+    async def _canary_checks(self, canary: dict) -> list:
+        """The known-content checks on the canary fixture page.
+
+        The fixture's power is that its content is KNOWN: the matched
+        user node must contain the canary prompt and the matched
+        assistant node the recorded response (by hash), so a selector
+        that still matches but no longer captures the answer body is
+        exposed. The structural markers recorded at creation must
+        still be inside the matched node (a narrowed scope usually
+        drops a marker), and the negative canary asserts the matched
+        node is not a bare label/placeholder (a node whose cleaned
+        text is empty must never be what the selector set calls the
+        answer)."""
+        codes = []
+        newest_user = await self._newest_user_turn_text()
+        if newest_user is None or self._text_hash(newest_user) != canary.get("prompt_hash"):
+            codes.append("WARN_CANARY_CONTENT")
+        counts = await self._assistant_generation_counts()
+        active = self._active_generation(counts)
+        if active is None:
+            return codes + ["WARN_CANARY_CONTENT"]
+        node = self.page.locator(ASSISTANT_TURN_SELECTORS_BY_GENERATION[active]).nth(counts[active] - 1)
+        try:
+            cleaned = self._clean_response_text(await node.inner_text(timeout=2000))
+        except Exception:
+            return codes + ["WARN_CANARY_CONTENT"]
+        if self._text_hash(cleaned) != canary.get("response_hash"):
+            if "WARN_CANARY_CONTENT" not in codes:
+                codes.append("WARN_CANARY_CONTENT")
+        if not cleaned:
+            codes.append("WARN_CANARY_NEGATIVE")
+        for marker in canary.get("markers", []):
+            selector = CANARY_MARKER_SELECTORS.get(marker)
+            if selector is None:
+                continue
+            try:
+                if await node.locator(selector).count() == 0:
+                    codes.append("WARN_CANARY_STRUCTURE")
+                    break
+            except Exception:
+                codes.append("WARN_CANARY_STRUCTURE")
+                break
+        recorded_paragraphs = canary.get("paragraphs", 0)
+        if recorded_paragraphs:
+            try:
+                if await node.locator("p").count() < recorded_paragraphs:
+                    if "WARN_CANARY_STRUCTURE" not in codes:
+                        codes.append("WARN_CANARY_STRUCTURE")
+            except Exception:
+                pass
+        return codes
+
+    async def _save_markup_snapshot(self) -> None:
+        """Save a trimmed DOM snapshot (structure only, text removed)
+        when a census alert fires, so the markup repair starts from
+        the actual new shape instead of a description of it
+        (Perplexity). Best-effort: a snapshot failure never masks the
+        warning that triggered it."""
+        try:
+            snapshot = await self.page.evaluate("""() => {
+                const els = document.querySelectorAll('[data-testid^="conversation-turn-"], main article');
+                return Array.from(els).slice(0, 20).map(el => ({
+                    tag: el.tagName,
+                    testid: el.getAttribute('data-testid'),
+                    author_role: el.getAttribute('data-message-author-role'),
+                    conversation_role: el.getAttribute('data-conversation-role'),
+                    dil: el.hasAttribute('data-dil-response'),
+                    classes: (el.getAttribute('class') || '').slice(0, 120),
+                    children: Array.from(el.children).slice(0, 8).map(c => c.tagName + (c.getAttribute('data-testid') ? '[' + c.getAttribute('data-testid') + ']' : '')),
+                }));
+            }""")
+            path = Path(self.config.SESSION_DIR) / f"markup_snapshot_{time.strftime('%Y%m%d_%H%M%S')}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+            logger.warning(f"markup census: trimmed DOM snapshot saved to {path}")
+        except Exception as exc:
+            logger.debug(f"markup census: snapshot unavailable ({exc})")
+
+    async def markup_census(self, force: bool = False) -> dict | None:
+        """Run the selector census when due; return its report, or
+        None when not due / no page is open.
+
+        Called from the status tool: the interval gate keeps status
+        cheap (a census loads the canary thread), and the auth
+        pre-check runs first — an expired session must be reported
+        as AUTH_REQUIRED, never misread as markup drift (Neon). Two
+        consecutive censuses producing the same code do not re-alert:
+        codes latch for 24h and alert on TRANSITIONS (Hydrogen)."""
+        if not self.page:
+            return None
+        state = self._load_census_state()
+        now = time.time()
+        if not force and now - float(state.get("last_census_at", 0)) < CENSUS_INTERVAL_S:
+            return None
+        report: dict = {"ran_at": now, "warnings": [], "latched": [], "canary": False}
+        try:
+            if await self._needs_login():
+                report["auth"] = "AUTH_REQUIRED"
+                state["last_census_at"] = now
+                self._save_census_state(state)
+                logger.warning("markup census: AUTH_REQUIRED — the session is signed out; markup alerts suppressed")
+                return report
+        except Exception:
+            pass
+        canary = state.get("canary")
+        fixture_page = False
+        if canary and canary.get("url"):
+            try:
+                await self.page.goto(canary["url"], wait_until="domcontentloaded", timeout=30000)
+                fixture_page = True
+                report["canary"] = True
+            except Exception as exc:
+                logger.warning(f"markup census: canary navigation failed ({exc}); censusing the current page instead")
+        # Wait for the page's rendering to SETTLE before measuring.
+        # Two live lessons (Mint VM, Dec 15, 2026) shaped this:
+        # domcontentloaded fires long before the SPA paints the
+        # thread (a census on the unpainted page reads all-zero
+        # counts and fires false UNKNOWN/CRIT warnings), and the
+        # [data-dil-response] wrapper plus rich blocks (tables) HYDRATE
+        # several seconds after the prose first appears — a census
+        # inside that window sees only the inner generation and
+        # fires false FALLBACK/STRUCTURE warnings. So the census
+        # polls the counts until they are UNCHANGED across two polls
+        # ~2s apart (with something actually present), bounded so a
+        # page that never settles is still censused as-is.
+        settle_deadline = time.monotonic() + (20.0 if fixture_page else 6.0)
+        previous_counts = None
+        while True:
+            try:
+                probe_counts = await self._run_selector_census()
+            except Exception:
+                probe_counts = None
+            if probe_counts is not None and previous_counts is not None:
+                present = (probe_counts["composer"] > 0
+                           or any(probe_counts["user"].values())
+                           or any(probe_counts["assistant"].values()))
+                if present and probe_counts == previous_counts:
+                    break
+            previous_counts = probe_counts
+            if time.monotonic() >= settle_deadline:
+                break
+            await asyncio.sleep(2.0)
+        counts = await self._run_selector_census()
+        report["counts"] = counts
+        codes = self._census_warnings(counts, fixture_page=fixture_page)
+        if fixture_page and canary:
+            # Dedupe against the whole list: a canary check can
+            # legitimately reach the same code by two paths (e.g.
+            # the user-node and response-node content checks), and a
+            # duplicated code would double-report through the latch
+            # logic (once as a warning, once as latched).
+            for code in await self._canary_checks(canary):
+                if code not in codes:
+                    codes.append(code)
+        # Baseline: the first warning-free census is the known-good
+        # reference; a later change of the active generation against
+        # it is logged as a transition even when the new generation
+        # still works (ChatGPT's baseline comparison).
+        if not codes and "baseline" not in state:
+            state["baseline"] = {"counts": counts, "recorded_at": now}
+        elif "baseline" in state:
+            base_active = (state["baseline"].get("counts") or {}).get("active_assistant_generation")
+            if base_active and counts.get("active_assistant_generation") not in (None, base_active):
+                logger.warning(
+                    f"markup census: active assistant generation changed vs baseline "
+                    f"({base_active} -> {counts.get('active_assistant_generation')})")
+        # Post-failure hook (Hydrogen): when a live consult's Layer 2
+        # or 3 has JUST failed, that failure state is the most
+        # valuable census moment — the caller forces a census then,
+        # and the log records drift vs latency immediately. (The
+        # force flag on this method is that hook's entry point.)
+        latched = state.setdefault("latched", {})
+        for code in codes:
+            if code in latched and now - float(latched[code]) < CENSUS_LATCH_S:
+                report["latched"].append(code)
+            else:
+                report["warnings"].append(code)
+                latched[code] = now
+        for code in list(latched):
+            if code not in codes:
+                logger.info(f"markup census: {code} recovered")
+                del latched[code]
+        state["last_census_at"] = now
+        self._save_census_state(state)
+        if report["warnings"]:
+            logger.warning(f"markup census warnings: {report['warnings']} counts={counts}")
+            await self._save_markup_snapshot()
+        return report
+
+    async def ensure_canary_thread(self) -> dict:
+        """Create the census canary thread once and record its
+        fixture (prompt/response hashes + the structural markers the
+        ACTUAL reply contains).
+
+        Deliberately NOT called from the status path: creating the
+        fixture sends a message on the account, which is a setup
+        action, not a probe side effect. It goes through the guarded
+        send/read path itself, so a fixture that cannot be created
+        cleanly fails loudly here instead of poisoning later
+        censuses."""
+        state = self._load_census_state()
+        if state.get("canary"):
+            return {"created": False, "canary": state["canary"]}
+        await self.new_chat()
+        await self.send_message(CANARY_PROMPT)
+        await self.wait_for_response(180)
+        answer = await self.get_last_response(timeout_s=30)
+        if not answer:
+            raise RuntimeError("canary creation failed: no acceptable response to the canary prompt")
+        markers = []
+        paragraphs = 0
+        node, _generation, status, _reason = await self._bound_answer_node()
+        if status == "ok":
+            for name, selector in CANARY_MARKER_SELECTORS.items():
+                try:
+                    if await node.locator(selector).count() > 0:
+                        markers.append(name)
+                except Exception:
+                    continue
+            try:
+                paragraphs = await node.locator("p").count()
+            except Exception:
+                paragraphs = 0
+        canary = {
+            "url": self.page.url,
+            "conversation_id": self._conversation_id_from_url(self.page.url),
+            "prompt_hash": self._text_hash(CANARY_PROMPT),
+            "response_hash": self._text_hash(answer),
+            "markers": markers,
+            "paragraphs": paragraphs,
+            "created_at": time.time(),
+        }
+        state["canary"] = canary
+        self._save_census_state(state)
+        logger.info(f"markup census: canary thread created ({canary['url']}), markers={markers}, paragraphs={paragraphs}")
+        return {"created": True, "canary": canary}
+
+    @staticmethod
+    def _text_hash(text: str) -> str:
+        """Hash of a message text, normalized the same way on the send
+        and read sides (whitespace collapsed): the UI may re-wrap or
+        re-space a rendered turn, but it may not change its words —
+        and a hash of the normalized words is what the FIX-002 guards
+        compare, never the raw HTML or the raw string."""
+        return hashlib.sha256(" ".join((text or "").split()).encode("utf-8")).hexdigest()
+
+    async def _newest_user_turn_text(self) -> str | None:
+        """The rendered text of the newest user turn, or None when it
+        cannot be read (selector miss, detached node). Callers treat
+        None as 'the UI does not allow a text check here' — the
+        FIX-002 wording — not as a mismatch."""
+        try:
+            turns = self.page.locator(USER_TURN_SELECTOR)
+            count = await turns.count()
+            if count == 0:
+                return None
+            return await turns.nth(count - 1).inner_text(timeout=1000)
+        except Exception:
+            return None
+
+    async def _verify_submission(self, user_turns_before: int, textarea=None, timeout_ms: int = 5000, expected_text: str | None = None) -> bool:
+        """Verify that a send actually submitted (AI panel fix, Dec 1 2026;
+        FIX-002 settlement, Dec 15 2026).
+
+        The SOLE positive proof is a NEW user turn in the conversation —
+        and, where the UI allows reading it, that turn's text must
+        hash-match the text that was sent. The composer-clear signal
+        the Dec 1 version accepted as secondary proof is REMOVED
+        entirely (research round-8 settlement): a cleared composer also
+        happens when a send is swallowed, rolled back, or moved to a
+        draft, so it certified sends that never posted — while a turn
+        that DID post with a lagging composer read was reported as a
+        failure. One signal, and it is the turn itself.
+
+        `textarea` is accepted and ignored, for signature compatibility
+        with the Dec 1 call sites. Polls briefly to let the UI update.
+        Selector/locator based only — no page eval (CSP-safe). Returns
+        False when no matching new turn appears in time, so callers
+        must not report an unverified send as successful.
+
+        The outcome is recorded on self._last_verify_outcome as it
+        develops — "no_new_turn" (the turn selectors matched nothing
+        new at all) vs "hash_mismatch" (a new turn appeared but is not
+        the sent text) — because the caller's failure message must
+        say WHICH happened: the Dec 15 live repair spent its first
+        phase chasing a send problem that was actually a selector
+        break, because both were reported as "not sent" (item 5).
+        """
+        expected_hash = self._text_hash(expected_text) if expected_text is not None else None
+        self._last_verify_outcome = "no_new_turn"
         deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
         while True:
             try:
                 if await self._count_user_turns() > user_turns_before:
-                    return True
-                composer_text = None
-                try:
-                    composer_text = await textarea.first.input_value(timeout=250)
-                except Exception:
-                    try:
-                        composer_text = await textarea.first.text_content()
-                    except Exception:
-                        composer_text = None
-                if composer_text is not None and composer_text.strip() == "":
-                    return True
+                    if expected_hash is None:
+                        self._last_verify_outcome = "verified"
+                        return True
+                    newest = await self._newest_user_turn_text()
+                    if newest is None:
+                        # The UI does not allow the text check here;
+                        # the new turn itself is the proof.
+                        self._last_verify_outcome = "verified"
+                        return True
+                    if self._text_hash(newest) == expected_hash:
+                        self._last_verify_outcome = "verified"
+                        return True
+                    # A new turn exists but it is not the text we sent
+                    # (a stale conversation, another tab's turn): not
+                    # our submission — keep polling until the deadline,
+                    # in case our turn renders after it.
+                    self._last_verify_outcome = "hash_mismatch"
             except Exception:
                 pass
             if asyncio.get_event_loop().time() >= deadline:
                 return False
             await asyncio.sleep(0.25)
 
-    async def _click_and_verify(self, button, user_turns_before: int, textarea) -> bool:
+    async def _click_and_verify(self, button, user_turns_before: int, textarea=None, expected_text: str | None = None) -> bool:
         """Click a send button and verify the submission; if the click does not
         verify, retry by dispatching the pointer-event sequence directly on the
         element (AI panel refinement, Dec 1 2026).
@@ -903,21 +2043,21 @@ class ChatGPTBrowserController:
         native-Chrome composer ignores locator/mouse clicks), while the
         synthetic pointer sequence (pointerdown/mousedown/pointerup/mouseup/
         click) does. Desktop clicks verify immediately, so the dispatch step
-        never engages there. Returns True only when submission verifies.
-        """
+        never engages there. Returns True only when submission verifies
+        (FIX-002: the new user turn, hash-matched where readable)."""
         try:
             await button.click()
         except Exception:
             pass
         else:
-            if await self._verify_submission(user_turns_before, textarea, timeout_ms=3000):
+            if await self._verify_submission(user_turns_before, textarea, timeout_ms=3000, expected_text=expected_text):
                 return True
         try:
             for event in ("pointerdown", "mousedown", "pointerup", "mouseup", "click"):
                 await button.dispatch_event(event)
         except Exception:
             return False
-        return await self._verify_submission(user_turns_before, textarea)
+        return await self._verify_submission(user_turns_before, textarea, expected_text=expected_text)
 
     async def wait_for_response(self, timeout: int = 30) -> bool:
         """Wait for ChatGPT to finish responding with error recovery"""
@@ -941,81 +2081,180 @@ class ChatGPTBrowserController:
             return False
 
     async def _wait_for_response_impl(self, timeout: int) -> bool:
-        """Implementation of wait for response logic"""
-        # Strategy: Wait for response action buttons (copy, like, etc.) to appear
-        # These only show up when the response is complete
-        
-        # First check if "Stop generating" button exists (indicates active generation)
-        stop_button = self.page.locator('button:has-text("Stop generating")').first
-        generation_active = await stop_button.count() > 0 and await stop_button.is_visible()
-        
-        if generation_active:
-            logger.debug("Generation is active, waiting for it to complete...")
-            # Wait for the stop button to disappear
-            try:
-                await self.page.wait_for_selector(
-                    'button:has-text("Stop generating")', 
-                    state="hidden", 
-                    timeout=timeout * 1000
-                )
-                logger.debug("Stop button disappeared, generation complete")
-            except PlaywrightTimeout:
-                logger.warning(f"Timeout waiting for generation to complete after {timeout}s")
-                return False
-        else:
-            logger.debug("No active generation detected")
-        
-        # Now wait for response action buttons to appear - these indicate completion
-        # Updated selectors based on actual ChatGPT UI (Dec 2024)
-        completion_indicators = [
-            'article button[aria-label="Copy"]',  # Copy button in response
-            'article button[aria-label="Good response"]',  # Feedback button
-            'article button[aria-label="Bad response"]',  # Feedback button  
-            'article button[aria-label="Read aloud"]',  # Read aloud button
-            'button:has-text("Copy")',  # Alternative: button with text
-            'button:has-text("Good response")',  # Alternative: feedback
-            'article:last-child button:has(img)',  # Last article with button icons
-        ]
-        
-        # Wait for any completion indicator to appear
-        response_complete = False
-        for selector in completion_indicators:
-            try:
-                element = self.page.locator(selector).first
-                # Quick check if already visible
-                if await element.count() > 0 and await element.is_visible():
-                    logger.debug(f"Response already complete, found: {selector}")
-                    response_complete = True
-                    break
-                    
-                # Wait for it to appear if not already visible
-                await self.page.wait_for_selector(selector, state="visible", timeout=5000)
-                logger.debug(f"Response complete, found indicator: {selector}")
-                response_complete = True
-                break
-            except PlaywrightTimeout:
-                continue
-            except Exception as e:
-                logger.debug(f"Error checking {selector}: {e}")
-                continue
-        
-        if not response_complete:
-            logger.warning("Could not confirm response completion via action buttons")
-            # Fallback: wait a bit for any final rendering
-            await asyncio.sleep(1)
-        
-        # Final wait for network idle to ensure everything is loaded
-        try:
-            await self.page.wait_for_load_state("networkidle", timeout=3000)
-        except PlaywrightTimeout:
-            logger.debug("Network idle timeout, but continuing")
-        
-        return True
+        """Implementation of wait for response logic.
 
-    async def get_last_response(self) -> str | None:
-        """Get the last response from ChatGPT"""
+        FIX-002 fix pass (Dec 15, 2026): completion requires POSITIVE
+        evidence — the bound node's action buttons present, or its
+        text stable across several seconds (see
+        _completion_evidence). The pre-pass logic treated "the stop
+        button is gone" as the primary completion signal and returned
+        True after a 1s fallback sleep when no buttons were found:
+        both are absences read as success, so a renamed stop button
+        (or a slow render) made this return True on a mid-stream
+        node, and the read that followed returned a truncated answer
+        that passed every other guard (Grok's streaming-completion
+        hole). Now a timeout with no positive evidence returns False
+        — loudly — and the read side applies its own acceptance rules
+        regardless."""
+        deadline = time.monotonic() + timeout
+        while True:
+            node = None
+            if self._sent_text_hash is not None and self._assistant_counts_before is not None:
+                # The node bound to the verified send, when there is
+                # one: waiting on any OTHER node could complete on a
+                # previous turn's furniture.
+                candidate, _generation, status, _reason = await self._bound_answer_node()
+                if status == "ok":
+                    node = candidate
+            if node is None:
+                counts = await self._assistant_generation_counts()
+                active = self._active_generation(counts)
+                if active is not None:
+                    node = self.page.locator(
+                        ASSISTANT_TURN_SELECTORS_BY_GENERATION[active]).nth(counts[active] - 1)
+            if node is not None:
+                if await self._is_error_node(node):
+                    # An error node is a FINISHED (failed) response:
+                    # no amount of waiting turns it into an answer,
+                    # and reporting "complete" here would hand it to
+                    # the read path as one.
+                    logger.error("wait_for_response: the response node is an error/system node, not an answer")
+                    return False
+                if await self._completion_evidence(node):
+                    return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    f"wait_for_response: no positive completion evidence within {timeout}s")
+                return False
+            await asyncio.sleep(0.5)
+
+    @staticmethod
+    def _clean_response_text(text_content: str) -> str:
+        """Strip the UI furniture from a response node's raw text:
+        the "X said:" prefix label and the feedback-prompt suffixes
+        the UI appends. Shared by the guarded and legacy read paths
+        so both judge the same cleaned text the acceptance rules and
+        the hash comparisons are defined over."""
+        prefixes_to_remove = [
+            "ChatGPT said:",
+            "ChatGPT",
+            "GPT-5 said:",
+            "GPT-5 Thinking said:",
+            "GPT-5 Pro said:",
+            "said:"
+        ]
+        cleaned_text = (text_content or "").strip()
+        for prefix in prefixes_to_remove:
+            if cleaned_text.startswith(prefix):
+                cleaned_text = cleaned_text[len(prefix):].strip()
+                break
+        suffixes_to_remove = [
+            "Do you like this personality?",
+            "Was this response helpful?",
+            "Is this what you were looking for?"
+        ]
+        for suffix in suffixes_to_remove:
+            if cleaned_text.endswith(suffix):
+                cleaned_text = cleaned_text[:-len(suffix)].strip()
+        return cleaned_text
+
+    async def get_last_response(self, timeout_s: float = 20.0) -> str | None:
+        """Get the last response from ChatGPT.
+
+        FIX-002, layer 3 (read-side hash guard): when this controller
+        has a verified send on record, the response is returned ONLY
+        if the conversation's user turn at the recorded index is the
+        newest user turn and its text hash-matches what was sent.
+        Without that guard, a read after a troubled send can return
+        the PREVIOUS turn's answer dressed as the new one (the Dec 5,
+        2026 round-2 failure family in the Gemini seat, same shape).
+        A guard failure returns None — no answer — never a stale one.
+        Standalone reads with no send on record keep the plain
+        last-response behavior: there is no expectation to check.
+
+        FIX-002 fix pass (Dec 15, 2026): the guarded path no longer
+        stops at the hash guard. It additionally requires the
+        conversation pin to hold, binds the read to the ONE assistant
+        node the verified send appended (turn-local binding +
+        exactly-one delta, _bound_answer_node), applies the
+        structural acceptance rules to that node (error/system nodes
+        are excluded outright — a verified send is not a verified
+        model response), and requires positive completion evidence
+        before returning. If no acceptable node appears within
+        timeout_s the read fails LOUDLY (an error log naming the last
+        state) and returns None: nothing is returned on a maybe."""
         if not self.page:
             return None
+
+        if self._sent_text_hash is not None and self._sent_turn_index is not None:
+            if not await self._check_conversation_pin():
+                logger.error("get_last_response: conversation pin check failed; refusing to attribute a response")
+                return None
+            try:
+                turns = self.page.locator(USER_TURN_SELECTOR)
+                count = await turns.count()
+                if count != self._sent_turn_index + 1:
+                    logger.error(
+                        "get_last_response: hash guard — expected the sent turn "
+                        f"to be the newest (index {self._sent_turn_index} of "
+                        f"{self._sent_turn_index + 1}), conversation has {count} "
+                        "user turns; refusing to attribute a response")
+                    return None
+                turn_text = await turns.nth(self._sent_turn_index).inner_text(timeout=1000)
+                if self._text_hash(turn_text) != self._sent_text_hash:
+                    logger.error(
+                        "get_last_response: hash guard — the newest user turn's "
+                        "text does not match the verified sent text; refusing "
+                        "to attribute a response")
+                    return None
+            except Exception as exc:
+                logger.error(f"get_last_response: hash guard could not run ({exc}); refusing to attribute a response")
+                return None
+
+            # The bound read: poll for the one node this send
+            # appended, and accept it only when it is provably the
+            # answer (acceptance rules) and provably finished
+            # (completion evidence). A candidate that fails acceptance
+            # for a GROWING reason (too short, no prose yet) keeps
+            # the poll alive — streaming nodes grow into answers; an
+            # ERROR node fails fast, because it will never grow into
+            # one.
+            deadline = time.monotonic() + timeout_s
+            last_state = "no poll yet"
+            while True:
+                node, generation, status, reason = await self._bound_answer_node()
+                last_state = f"binding {status}: {reason}"
+                if status == "fail":
+                    logger.error(f"get_last_response: turn-local binding failed ({reason}); refusing to attribute a response")
+                    return None
+                if status == "ok":
+                    if await self._is_error_node(node):
+                        logger.error(
+                            "get_last_response: the post-send node is an error/system "
+                            "node (the send verified, but the model call failed); "
+                            "refusing to return it as the answer")
+                        return None
+                    try:
+                        raw_text = await node.inner_text(timeout=2000)
+                    except Exception as exc:
+                        last_state = f"node text unreadable ({exc})"
+                        raw_text = None
+                    if raw_text is not None:
+                        cleaned = self._clean_response_text(raw_text)
+                        accepted, why = await self._acceptance_check(node, cleaned)
+                        last_state = f"acceptance: {why}"
+                        if accepted and await self._completion_evidence(node):
+                            counts = await self._assistant_generation_counts()
+                            self._log_consult_telemetry(generation, counts, note="guarded read accepted")
+                            await self._container_ratio_check(node, cleaned)
+                            await self._copy_cross_check(node, cleaned)
+                            return cleaned
+                if time.monotonic() >= deadline:
+                    logger.error(
+                        f"get_last_response: no acceptable response within "
+                        f"{timeout_s}s (last state: {last_state}); returning no answer")
+                    return None
+                await asyncio.sleep(0.5)
 
         try:
             # Primary method: Get all article elements (conversation messages)
@@ -1024,7 +2263,7 @@ class ChatGPTBrowserController:
             if not articles:
                 # Fallback: Try other message selectors
                 message_selectors = [
-                    'div[data-message-author-role="assistant"]',
+                    *ASSISTANT_TURN_SELECTORS,
                     'div.group:has(div:has-text("ChatGPT"))',
                     'div.flex.flex-col:has(div:has-text("said:"))',
                 ]
@@ -1041,39 +2280,11 @@ class ChatGPTBrowserController:
             # Get the last article (should be assistant's response)
             last_article = articles[-1]
 
-            # Extract text content
+            # Extract text content and clean it with the shared
+            # cleaner (the guarded path above judges the same cleaned
+            # text, so the two paths cannot drift apart).
             text_content = await last_article.inner_text()
-
-            # Clean up the text
-            # Remove common prefixes
-            prefixes_to_remove = [
-                "ChatGPT said:",
-                "ChatGPT",
-                "GPT-5 said:",
-                "GPT-5 Thinking said:",
-                "GPT-5 Pro said:",
-                "said:"
-            ]
-            
-            cleaned_text = text_content.strip()
-            for prefix in prefixes_to_remove:
-                if cleaned_text.startswith(prefix):
-                    cleaned_text = cleaned_text[len(prefix):].strip()
-                    break
-            
-            # Also check for "Do you like this personality?" and similar suffixes
-            # These are sometimes added by ChatGPT
-            suffixes_to_remove = [
-                "Do you like this personality?",
-                "Was this response helpful?",
-                "Is this what you were looking for?"
-            ]
-            
-            for suffix in suffixes_to_remove:
-                if cleaned_text.endswith(suffix):
-                    cleaned_text = cleaned_text[:-len(suffix)].strip()
-
-            return cleaned_text
+            return self._clean_response_text(text_content)
 
         except Exception as e:
             logger.error(f"Failed to get last response: {e}")

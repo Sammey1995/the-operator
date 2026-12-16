@@ -97,6 +97,21 @@ async def list_tools() -> list[Tool]:
             inputSchema={"type": "object", "properties": {}, "required": []},
         ),
         Tool(
+            name="chatgpt_markup_census",
+            description="Run the ChatGPT selector census now (FIX-002 early warning: per-generation selector counts on the canary thread, named markup warning codes). With init_canary=true, create the canary fixture thread first if none exists.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "init_canary": {
+                        "type": "boolean",
+                        "description": "Create the canary fixture thread first if none is recorded",
+                        "default": False,
+                    }
+                },
+                "required": [],
+            },
+        ),
+        Tool(
             name="chatgpt_wait_response",
             description="Wait for ChatGPT to finish responding",
             inputSchema={
@@ -366,7 +381,44 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
                 model = await ctrl.get_current_model()
                 result["current_model"] = model
 
+            # FIX-002 fix pass: the selector census rides the status
+            # probe (its agreed home) but is interval-gated inside
+            # markup_census, so ordinary status calls stay cheap; the
+            # field appears only when a census actually ran. It is
+            # EARLY WARNING only — warnings never change the ready
+            # state, because a fallback generation still serves
+            # consults and the live gates live in the read path.
+            try:
+                census = await ctrl.markup_census()
+                if census is not None:
+                    result["markup_census"] = census
+            except Exception as census_exc:
+                logger.warning(f"markup census failed inside status: {census_exc}")
+
             return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
+        elif name == "chatgpt_markup_census":
+            # The manual census entry point: forces a run regardless
+            # of the interval gate, and (only when asked) creates the
+            # canary fixture — creating it sends a message on the
+            # account, so it is never a status-probe side effect.
+            # Lazily launch first, like chatgpt_status: on a fresh
+            # server process there is no page yet, and a census that
+            # silently returns null for want of a launch would read
+            # as "no warnings" — the absence-as-pass shape this whole
+            # pass exists to remove.
+            if not ctrl.page:
+                try:
+                    await ctrl.launch()
+                except Exception:
+                    pass
+            if arguments.get("init_canary"):
+                canary_result = await ctrl.ensure_canary_thread()
+            else:
+                canary_result = None
+            census = await ctrl.markup_census(force=True)
+            return [TextContent(type="text", text=json.dumps(
+                {"canary": canary_result, "census": census}, indent=2))]
 
         elif name == "chatgpt_wait_response":
             timeout = arguments.get("timeout", 30)
