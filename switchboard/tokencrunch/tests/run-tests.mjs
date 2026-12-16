@@ -1,9 +1,21 @@
 // run-tests.mjs — the TokenCrunch engine's parity gates, runnable in
 // Node: `node tests/run-tests.mjs`. Every gate compares against
 // reference material generated from the REAL Python stack (Toonify
-// 1.6.0, tiktoken 0.14.0, headroom 0.45.0 via app_engine v1.18) —
+// 1.6.0, tiktoken 0.14.0, headroom 0.45.0 via app_engine) —
 // never against the port's own output, so a port bug cannot ratify
 // itself. Exit code 0 only when every gate is green.
+//
+// Engine v1.19 (FIX-001, Dec 15, 2026): the reference stack is now
+// app_engine v1.19 + the vendored toon2 package (Toonify 1.6.0 plus
+// the tagged tabular v2 extension for mixed-type columns). Exactly
+// eight pieces of reference material changed, each because v1.18
+// provably LOST data there and v1.19 round-trips it: the golden
+// record rows-mixed-types.json/toon (FAILED-VERIFY-TOON -> OK; the
+// pre-bump corpus is kept as golden.json.bak-v118) and the expected
+// outputs of fixtures 17, 18, 20, 28, 33, 49, 52 — regenerated from
+// the Python v1.19 encoder. Every other reference is byte-identical
+// to the v1.18 generation. tests/fix001-v2.mjs carries the v2
+// property gates (corpus, corruption, fail-closed diagnostics).
 //
 // Gates:
 //  1. SHA-256 known answers (FIPS 180-4 published vectors).

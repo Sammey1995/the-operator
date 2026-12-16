@@ -6,7 +6,7 @@
    "job_id": 0,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 18,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -24,7 +24,7 @@
    "job_id": 1,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 18,
    "stages": [
     "toonify:skipped (input is not JSON)",
@@ -42,7 +42,7 @@
    "job_id": 2,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 18,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -170,7 +170,7 @@
    "job_id": 9,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 0,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -188,7 +188,7 @@
    "job_id": 10,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 0,
    "stages": [
     "toonify:skipped (input is not JSON)",
@@ -206,7 +206,7 @@
    "job_id": 11,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 0,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -234,7 +234,7 @@
    "stages": [
     "headroom:lossless:table(100->len=10376)",
     "token-gain:ok (~7117 -> ~3723 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 22042,
    "in_tokens": 7117,
@@ -287,7 +287,7 @@
     "headroom:lossless:table(100->len=10376)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~7117 -> ~3723 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 22042,
    "in_tokens": 7117,
@@ -414,7 +414,7 @@
     "toonify:applied (570 -> 322 chars; strict type-aware round-trip identical)",
     "token-gain:ok (~192 -> ~126 tokens)",
     "toonify:verified on final written bytes (decode == encoded data)",
-    "headroom:verified (stage output recovered == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (stage output recovered == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 570,
    "in_tokens": 192,
@@ -430,7 +430,7 @@
    "job_id": 21,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 415,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -448,7 +448,7 @@
    "job_id": 22,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 415,
    "stages": [
     "toonify:skipped (input is not JSON)",
@@ -466,7 +466,7 @@
    "job_id": 23,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 415,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -494,7 +494,7 @@
    "stages": [
     "headroom:lossless:table(50->len=1109)",
     "token-gain:ok (~1852 -> ~670 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 4310,
    "in_tokens": 1852,
@@ -547,7 +547,7 @@
     "headroom:lossless:table(50->len=1109)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~1852 -> ~670 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 4310,
    "in_tokens": 1852,
@@ -573,7 +573,7 @@
    "stages": [
     "headroom:lossless:table(30->len=699)",
     "token-gain:ok (~541 -> ~310 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 1130,
    "in_tokens": 541,
@@ -626,7 +626,7 @@
     "headroom:lossless:table(30->len=699)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~541 -> ~310 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 1130,
    "in_tokens": 541,
@@ -652,7 +652,7 @@
    "stages": [
     "headroom:lossless:table(240->len=1605)",
     "token-gain:ok (~2161 -> ~1239 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 3510,
    "in_tokens": 2161,
@@ -705,7 +705,7 @@
     "headroom:lossless:table(240->len=1605)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~2161 -> ~1239 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 3510,
    "in_tokens": 2161,
@@ -731,7 +731,7 @@
    "stages": [
     "headroom:lossless:table(240->len=2004)",
     "token-gain:ok (~3062 -> ~1482 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 5880,
    "in_tokens": 3062,
@@ -745,11 +745,19 @@
   "mode": "toon",
   "result": {
    "job_id": 34,
-   "status": "FAILED-VERIFY-TOON",
-   "reason_code": "toon-round-trip",
-   "reason": "TOON decode round-trip did not reproduce the input",
+   "status": "OK",
+   "reason_code": "ok",
+   "reason": "",
+   "out_bytes": 3036,
+   "out_tokens": 2236,
+   "out_sha256": "10cd0976f977d114ffa1ef505674e4a1783b149634108e004874452c2c368682",
+   "headroom_verified": false,
+   "toon_verified": true,
+   "toon_verify_how": "strict",
    "stages": [
-    "toonify:DISCARDED (decode round-trip differs) — pre-Toonify form kept"
+    "toonify:applied (5880 -> 3036 chars; strict type-aware round-trip identical)",
+    "token-gain:ok (~3062 -> ~2236 tokens)",
+    "toonify:verified on final written bytes (decode == encoded data)"
    ],
    "in_bytes": 5880,
    "in_tokens": 3062,
@@ -774,7 +782,7 @@
     "headroom:lossless:table(240->len=2004)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~3062 -> ~1482 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 5880,
    "in_tokens": 3062,
@@ -800,7 +808,7 @@
    "stages": [
     "headroom:lossless:table(160->len=1352)",
     "token-gain:ok (~2361 -> ~775 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 4120,
    "in_tokens": 2361,
@@ -845,7 +853,7 @@
     "headroom:lossless:table(160->len=1352)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~2361 -> ~775 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 4120,
    "in_tokens": 2361,
@@ -871,7 +879,7 @@
    "stages": [
     "headroom:lossless:table(60->len=834)",
     "token-gain:ok (~854 -> ~381 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 2244,
    "in_tokens": 854,
@@ -924,7 +932,7 @@
     "headroom:lossless:table(60->len=834)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~854 -> ~381 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 2244,
    "in_tokens": 854,
@@ -950,7 +958,7 @@
    "stages": [
     "headroom:lossless:table(200->len=6748)",
     "token-gain:ok (~5601 -> ~2016 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 16890,
    "in_tokens": 5601,
@@ -1003,7 +1011,7 @@
     "headroom:lossless:table(200->len=6748)",
     "toonify:no-gain (kept pre-Toonify form)",
     "token-gain:ok (~5601 -> ~2016 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 16890,
    "in_tokens": 5601,
@@ -1075,7 +1083,7 @@
     "toonify:applied (415 -> 204 chars; strict type-aware round-trip identical)",
     "token-gain:ok (~141 -> ~65 tokens)",
     "toonify:verified on final written bytes (decode == encoded data)",
-    "headroom:verified (stage output recovered == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (stage output recovered == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 415,
    "in_tokens": 141,
@@ -1091,7 +1099,7 @@
    "job_id": 48,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 720,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -1109,7 +1117,7 @@
    "job_id": 49,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 720,
    "stages": [
     "toonify:skipped (input is not JSON)",
@@ -1127,7 +1135,7 @@
    "job_id": 50,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 720,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -1255,7 +1263,7 @@
    "job_id": 57,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 1,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -1273,7 +1281,7 @@
    "job_id": 58,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 1,
    "stages": [
     "toonify:skipped (input is not JSON)",
@@ -1291,7 +1299,7 @@
    "job_id": 59,
    "status": "NO-GAIN",
    "reason_code": "no-gain",
-   "reason": "not JSON — nothing for the lossless tools to restructure",
+   "reason": "not JSON \u2014 nothing for the lossless tools to restructure",
    "out_tokens": 1,
    "stages": [
     "headroom:skipped (input is not JSON; prose passes through)",
@@ -1329,7 +1337,7 @@
    "reason_code": "toon-round-trip",
    "reason": "TOON decode round-trip did not reproduce the input",
    "stages": [
-    "toonify:DISCARDED (decode round-trip differs) — pre-Toonify form kept"
+    "toonify:DISCARDED (decode round-trip differs) \u2014 pre-Toonify form kept"
    ],
    "in_bytes": 7,
    "in_tokens": 3,
@@ -1347,7 +1355,7 @@
    "out_tokens": 3,
    "stages": [
     "headroom:passthrough",
-    "toonify:DISCARDED (decode round-trip differs) — pre-Toonify form kept",
+    "toonify:DISCARDED (decode round-trip differs) \u2014 pre-Toonify form kept",
     "token-gain:NO-GAIN (final ~3 tokens >= raw ~3)"
    ],
    "in_bytes": 7,
@@ -1372,7 +1380,7 @@
    "stages": [
     "headroom:lossless:table(30->len=1037)",
     "token-gain:ok (~849 -> ~323 tokens)",
-    "headroom:verified (independent recovery == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (independent recovery == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 2536,
    "in_tokens": 849,
@@ -1426,7 +1434,7 @@
     "toonify:applied (1093 -> 1089 chars; strict type-aware round-trip identical)",
     "token-gain:ok (~849 -> ~322 tokens)",
     "toonify:verified on final written bytes (decode == encoded data)",
-    "headroom:verified (stage output recovered == original data; absent-key ≡ null normalization of the table format applied)"
+    "headroom:verified (stage output recovered == original data; absent-key \u2261 null normalization of the table format applied)"
    ],
    "in_bytes": 2536,
    "in_tokens": 849,
