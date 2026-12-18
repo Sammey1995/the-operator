@@ -4,9 +4,9 @@
 CONTRACT — impersonates the vendored Gemini CLI module,
 switchboard/gemini/gemini.py, at the surface the adapter
 (operator/switchboard/gemini_engine.py) consumes: DEFAULT_MODEL plus
-cmd_models() -> int and cmd_ask(model, prompt) -> int, where the int
-is the process-style exit code and all output goes to stdout/stderr
-as printed lines.
+api_models()/api_ask() returning structured dicts (FIX-069 — the
+adapter consumes return values, never captured prints), plus the
+cmd_* printing shells the CLI surface keeps.
 
 Defining choice: failures here are PRINTED "error: ..." lines on
 stderr with return 1 — the behavior of the real script's CLI
@@ -31,29 +31,32 @@ import sys
 DEFAULT_MODEL = "fake-model-1"
 
 
+def api_models(timeout_s=60, api_key=None):
+    return {"ok": True, "models": ["models/fake-model-1"], "source": "fake"}
+
+
 def cmd_models():
     print('{"count": 1, "models": ["models/fake-model-1"]}')
     return 0
 
 
-def cmd_ask(model, prompt):
+def api_ask(model, prompt, timeout_s=60, api_key=None):
     # Trigger tokens, one per classification branch the adapter must
     # exercise: BLOCKME = provider block (refused), RATEME = quota
     # (unavailable), NOKEY = missing key (unavailable, auth failure),
     # BADKEY = rejected key (error text the panel's auth-failure test
     # must recognize). Anything else is the happy path below.
     if "BLOCKME" in prompt:
-        print("error: the provider blocked the prompt (SAFETY)", file=sys.stderr)
-        return 1
+        return {"ok": False, "kind": "blocked", "finish_reason": "SAFETY",
+                "error": "the provider blocked the prompt (SAFETY)"}
     if "RATEME" in prompt:
-        print("error: HTTP 429 Too Many Requests: quota exceeded", file=sys.stderr)
-        return 1
+        return {"ok": False, "http_code": 429,
+                "error": "HTTP 429 Too Many Requests: quota exceeded"}
     if "NOKEY" in prompt:
-        print("error: no gemini api key configured for this account", file=sys.stderr)
-        return 1
+        return {"ok": False, "error": "no gemini api key configured for this account"}
     if "BADKEY" in prompt:
-        print("error: HTTP 403 PERMISSION_DENIED: API key not valid", file=sys.stderr)
-        return 1
+        return {"ok": False, "http_code": 403,
+                "error": "HTTP 403 PERMISSION_DENIED: API key not valid"}
     # Judge tokens (Option A advisory seat judge, Dec 11, 2026): the
     # judge prompt is recognizable by its fixed ruling header, which
     # the prompt's instructions quote — so any prompt carrying it gets
@@ -66,25 +69,23 @@ def cmd_ask(model, prompt):
     # the judge's own seat (favored_own_answer must come out True).
     if "JUDGE RULING" in prompt:
         if "JUDGEGARBAGE" in prompt:
-            print("The panel makes several interesting points and I have thoughts about all of them, but no structured ruling follows.")
-            return 0
+            return {"ok": True, "text": "The panel makes several interesting points and I have thoughts about all of them, but no structured ruling follows.", "finish_reason": "STOP", "truncated": False}
         if "JUDGESELF" in prompt:
-            print("JUDGE RULING")
-            print("CONCLUSION: The conclusion the panel reached is the right one.")
-            print("SUPPORT: gemini")
-            print("COUNTERARGUMENT: The strongest counter is that only one seat's final answer was weighed.")
-            print("VERDICT: AGREE")
-            return 0
-        print("JUDGE RULING")
-        print("CONCLUSION: The panel's answers converge on the recorded conclusion.")
-        print("SUPPORT: chatgpt, perplexity")
-        print("COUNTERARGUMENT: The strongest counter is that the record behind the conclusion is thin.")
-        print("VERDICT: AGREE")
-        return 0
+            return {"ok": True, "text": "JUDGE RULING" + "\n" + "CONCLUSION: The conclusion the panel reached is the right one." + "\n" + "SUPPORT: gemini" + "\n" + "COUNTERARGUMENT: The strongest counter is that only one seat's final answer was weighed." + "\n" + "VERDICT: AGREE", "finish_reason": "STOP", "truncated": False}
+        return {"ok": True, "text": "JUDGE RULING" + "\n" + "CONCLUSION: The panel's answers converge on the recorded conclusion." + "\n" + "SUPPORT: chatgpt, perplexity" + "\n" + "COUNTERARGUMENT: The strongest counter is that the record behind the conclusion is thin." + "\n" + "VERDICT: AGREE", "finish_reason": "STOP", "truncated": False}
     # Happy path: the answer EMBEDS the prompt (and the model)
     # because adapter tests assert on answer content and on the
     # classifier's reading of it, not merely on success — a constant
     # "ok" answer would pass a success check while proving nothing
     # about which prompt was answered or which model was used.
-    print(f"FAKE GEMINI ANSWER (model={model}): {prompt}")
+    return {"ok": True, "text": f"FAKE GEMINI ANSWER (model={model}): {prompt}",
+            "finish_reason": "STOP", "truncated": False}
+
+
+def cmd_ask(model, prompt):
+    result = api_ask(model, prompt)
+    if not result["ok"]:
+        print(f"error: {result['error']}", file=sys.stderr)
+        return 1
+    print(result["text"])
     return 0

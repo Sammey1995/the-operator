@@ -74,3 +74,12 @@ def cmd_ask(model, prompt):
             429, "Too Many Requests", "Quota exceeded for this API key."
         )
     raise _invalid_key()
+
+
+# Structured surface (FIX-069): same raised operational errors as cmd_*.
+def api_models(timeout_s=60, api_key=None):
+    raise _invalid_key()
+
+
+def api_ask(model, prompt, timeout_s=60, api_key=None):
+    return cmd_ask(model, prompt)

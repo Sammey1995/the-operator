@@ -78,3 +78,19 @@ def cmd_ask(model, prompt):
         return 1
     print(f"FAKE GEMINI ANSWER (model={model}) KEY={key}: {prompt}")
     return 0
+
+
+# Structured surface (FIX-069): an explicit api_key PARAMETER wins first,
+# exactly like the real vendored _call; env/file only when none is passed.
+def api_models(timeout_s=60, api_key=None):
+    if not (api_key or _resolve_key()):
+        return {"ok": False, "error": "no gemini api key configured on this device"}
+    return {"ok": True, "models": ["models/fake-model-1"], "source": "fake"}
+
+
+def api_ask(model, prompt, timeout_s=60, api_key=None):
+    key = api_key or _resolve_key()
+    if key is None:
+        return {"ok": False, "error": "no gemini api key configured on this device"}
+    return {"ok": True, "text": f"FAKE GEMINI ANSWER (model={model}) KEY={key}: {prompt}",
+            "finish_reason": "STOP", "truncated": False}

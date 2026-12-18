@@ -95,7 +95,20 @@ that is filled in (see below); otherwise it is read by the vendored
 ChatGPT/Perplexity sessions live only in those servers' own browsers.
 
 Config lookup order: `$PANEL_CONFIG`, then `operator/config.json`, then
-`~/.config/the-operator/config.json`, then built-in defaults.
+`~/.config/the-operator/config.json`, then built-in defaults. Defaults are
+only for *no config anywhere*: a config file that exists but is malformed or
+invalid (or a `$PANEL_CONFIG` naming a missing file) is a loud error and
+nothing runs — falling back quietly could re-enable a seat the file disabled
+(FIX-047, Dec 17, 2026). Boolean keys accept `true`/`false` (string spellings
+like `"false"` are understood, nonsense is refused), a bare
+`{"gemini": false}` is the `enabled` shorthand, and partial sections merge
+recursively over the defaults — except `env`/`models`, which replace
+wholesale when present (an explicit `"env": {}` means no `DISPLAY`).
+A near-miss key (`{"Gemini": false}`, `"Enabled"`, `"enable"`) has no effect
+but is never silent: the log warns naming the key it probably meant
+(FIX-052). Unknown sections and `_comment` notes pass through untouched.
+Seat locks exclude other threads of the same server as well as other
+processes — a second concurrent call for a busy seat gets `seat_busy`.
 
 **Browser-login credentials + the Gemini route switch** live in a separate
 file, `operator/credentials.conf` (template: `operator/credentials.example.conf`),

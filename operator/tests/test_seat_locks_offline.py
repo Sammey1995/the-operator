@@ -287,15 +287,20 @@ class PanelInterlockTests(unittest.TestCase):
 
 
 class TaxonomyTests(unittest.TestCase):
-    def test_taxonomy_is_exactly_the_six_settled_values(self):
-        # DeepSeek round 6, adopted verbatim: contention and the
-        # answer-failure families are separate counters, and a new
-        # value must be a deliberate design change, not a typo that
-        # silently splits a counter.
+    def test_taxonomy_is_exactly_the_settled_values(self):
+        # DeepSeek round 6, adopted verbatim, then extended ONCE,
+        # deliberately (Dec 17, 2026, FIX-055 remainder): the
+        # Perplexity delivery values were produced for real but sat
+        # outside the contract, so counters keyed to the taxonomy
+        # missed them. Contention and the answer-failure families stay
+        # separate counters, and a new value must still be a deliberate
+        # design change, not a typo that silently splits a counter.
         self.assertEqual(
             set(seat_locks.FAILURE_TAXONOMY),
             {"seat_busy", "seat_infra_error", "seat_ui_stub",
-             "seat_error_boilerplate", "seat_no_answer", "seat_refusal"},
+             "seat_error_boilerplate", "seat_no_answer", "seat_refusal",
+             "false_missing_payload", "missing_payload_claim_unverified",
+             "access_blocked", "signed_in_wall_conflict", "delivery_error"},
         )
 
 

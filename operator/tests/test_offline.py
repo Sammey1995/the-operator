@@ -131,7 +131,11 @@ class PanelOfflineTests(unittest.TestCase):
 
     def test_perplexity_ok_parse(self):
         res = self.panel.ask_perplexity("what is a banana?")
-        self.assertEqual(res["status"], "ok")
+        # FIX-084 (Dec 18, 2026): the MCP route cannot verify
+        # delivery, so its parsed text is UNVERIFIED, never ok --
+        # text/thread/sources all preserved, consensus refused.
+        self.assertEqual(res["status"], "unverified")
+        self.assertFalse(res["consensus_eligible"])
         self.assertIn("FAKE PPLX ANSWER", res["answer"])
         self.assertEqual(res["thread"], "https://www.perplexity.ai/search/fake-thread")
         self.assertEqual(len(res["sources"]), 2)
@@ -173,6 +177,7 @@ class PerplexityLaunchDeathTests(unittest.TestCase):
         from the_operator.switchboard.perplexity_engine import browser_launch_died
         self.assertTrue(browser_launch_died("<process did exit: exitCode=null, signal=SIGTRAP>"))
         self.assertTrue(browser_launch_died("chrome exited with exitcode=133"))
+        self.assertTrue(browser_launch_died("exit code 133."))  # punctuation still ends the exact code
 
     def test_generic_failures_do_not_match(self):
         from the_operator.switchboard.perplexity_engine import browser_launch_died
@@ -180,6 +185,11 @@ class PerplexityLaunchDeathTests(unittest.TestCase):
         self.assertFalse(browser_launch_died("No answer found"))
         self.assertFalse(browser_launch_died("network unreachable"))
         self.assertFalse(browser_launch_died("Target page, context or browser has been closed"))  # mid-session close, not a launch death
+        # Longer codes sharing the 133 prefix are different failures and
+        # must not engage the launch-death-only failsafe (see detector).
+        self.assertFalse(browser_launch_died("chrome exited with exitcode=1330"))
+        self.assertFalse(browser_launch_died("exitcode: 1337"))
+        self.assertFalse(browser_launch_died("exit code 1330"))
         self.assertFalse(browser_launch_died(""))
         self.assertFalse(browser_launch_died(None))
 
@@ -478,13 +488,17 @@ class GoogleLoginFlowTests(unittest.TestCase):
         return GoogleLoginFlow(page, settings, is_done=lambda: page.finished,
                                totp_provider=totp_provider, max_steps=max_steps)
 
-    def test_consent_passkey_then_password(self):
+    def test_identifier_passkey_then_password(self):
+        # The consent screen that used to open this script is dropped:
+        # since Samuel's Dec 17, 2026 call a consent wall stops the flow
+        # unclicked (test_google_consent_offline.py owns that proof), so
+        # this gauntlet now proves the passkey escape on its own.
         from the_operator.switchboard.google_login import OK
         from fake_gemini_web import FakeLoginPage, script_consent_identifier_passkey_password
-        page = FakeLoginPage(script_consent_identifier_passkey_password())
+        page = FakeLoginPage(script_consent_identifier_passkey_password()[1:])
         res = self._flow(page, self._settings(mode=0)).run()
         self.assertEqual(res.status, OK)
-        self.assertIn("Accept all", page.clicked)          # cookie popup handled
+        self.assertNotIn("Accept all", page.clicked)       # consent never clicked
         self.assertIn("Try another way", page.clicked)     # passkey prompt bypassed
         self.assertIn("Enter your password", page.clicked)  # ...to the password path
         self.assertEqual(page.filled["email"], "fake@fakemail.com")
@@ -734,17 +748,30 @@ class DedicatedProfileGuardTests(unittest.TestCase):
             "browser_controller.py")
         with open(source, encoding="utf-8") as fh:
             tree = ast.parse(fh.read())
-        func = next(node for node in tree.body
-                    if isinstance(node, ast.FunctionDef)
-                    and node.name == "_panel_user_data_dir")
-        namespace = {"Path": Path}
-        exec(compile(ast.Module(body=[func], type_ignores=[]),
+        # FIX-065: the resolver now guard-checks its candidates, so the
+        # extraction carries the self-contained guard block with it
+        # (patterns, error, helpers) — still ast, still no Playwright.
+        import re as _re
+
+        wanted = {"_profile_components", "_is_default_profile_path",
+                  "_normalized_profile", "_panel_profile_candidates",
+                  "_configured_profile_dir", "_panel_user_data_dir"}
+        nodes = [node for node in tree.body
+                 if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+                 or (isinstance(node, ast.ClassDef)
+                     and node.name == "CDPProfileError")
+                 or (isinstance(node, ast.Assign) and any(
+                     getattr(t, "id", None) == "DEFAULT_PROFILE_PATTERNS"
+                     for t in node.targets))]
+        namespace = {"Path": Path, "os": os, "re": _re, "sys": sys}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]),
                      source, "exec"), namespace)
         resolver = namespace["_panel_user_data_dir"]
 
         home = os.path.join(self.tmp, "home")
         os.makedirs(home)
-        env = {"HOME": home, "USERPROFILE": home}
+        env = {"HOME": home, "USERPROFILE": home,
+               "OPERATOR_CHATGPT_PROFILE_DIR": ""}
         with mock.patch.dict(os.environ, env):
             created = resolver()
         self.assertEqual(created.name, "muse")
@@ -2200,22 +2227,27 @@ class GeminiAskReloadRoundStaleAnswerTests(unittest.TestCase):
                         response_via_dom_only=True, answer_after_polls=120)
         session = self._session(page)
         self._fast_clock()
-        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "6")
+        # 600: timeout is the TOTAL deadline now (FIX-086) and round
+        # 1 keeps a reserve inside it; the cap under test (300) is
+        # what this pins, not the caller's budget.
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=600), "6")
         self.assertEqual(page.state.get("reloads", 0), 0)
 
-    def test_idle_turn_at_cap_still_reloads(self):
-        # The other half of the Dec 6 gate: a turn that verifiably
-        # started but shows NO generation activity at the cap must
-        # still take the reload path — the live-turn wait protects
-        # a visibly live stream, not a dead one. Here round 1's
-        # page instance never renders its turn's answer; the
-        # reloaded instance answers with the new turn's own text.
+    def test_idle_started_turn_is_never_blind_resent(self):
+        # SUPERSEDED Dec 18, 2026 (FIX-096): the Dec 6 gate reloaded
+        # and RESENT a turn that verifiably started but went idle.
+        # That is the blind duplicate the panel banned -- the turn
+        # may have committed server-side, and a resend can duplicate
+        # it or bind a late-rendering first answer to the second
+        # turn.  Ambiguous committed-but-unread now fails closed:
+        # honest "", no reload, no second send.  Turns that never
+        # started keep the reload recovery (tests above).
         page = _AskPage(prior_response="4", answer_text="6",
                         response_via_dom_only=True, answer_on_reload=True)
         session = self._session(page)
         self._fast_clock()
-        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "6")
-        self.assertEqual(page.state.get("reloads", 0), 1)
+        self.assertEqual(session.ask("What is 3+3?", timeout_s=300), "")
+        self.assertEqual(page.state.get("reloads", 0), 0)
 
     def test_live_turn_that_never_finishes_returns_empty_not_stale(self):
         # Stale-answer negative control for the Dec 6 gate:
@@ -2351,8 +2383,11 @@ class GeminiRollbackFastFailTests(unittest.TestCase):
         page = _AskPage(rollbacks_left=99, click_sends=True)
         session = self._session(page, log=logs.append)
         self._fast_clock()
+        # timeout is the TOTAL deadline now (FIX-086, no +90 slack),
+        # so the fixture budgets realistically for two re-sends plus
+        # a reload round on the fast clock.
         self.assertEqual(
-            session.ask("What is 6 + 8? Reply with just the number.", timeout_s=30),
+            session.ask("What is 6 + 8? Reply with just the number.", timeout_s=600),
             "")
         # Per-ask cap spent exactly: round 1 made its original send
         # plus the 2 allowed re-sends; the reload round's send was
@@ -3464,12 +3499,12 @@ class GeminiRoutingTests(unittest.TestCase):
             fh.write(
                 "import sys\n"
                 "DEFAULT_MODEL = 'fake'\n"
-                "def cmd_models():\n"
-                "    print('error: no gemini api key configured', file=sys.stderr)\n"
-                "    return 1\n"
-                "def cmd_ask(model, prompt):\n"
-                "    print('error: no gemini api key configured', file=sys.stderr)\n"
-                "    return 1\n"
+                # FIX-069 structured surface: the adapter consumes
+                # return values, never captured prints.
+                "def api_models(timeout_s=60, api_key=None):\n"
+                "    return {'ok': False, 'error': 'no gemini api key configured'}\n"
+                "def api_ask(model, prompt, timeout_s=60, api_key=None):\n"
+                "    return {'ok': False, 'error': 'no gemini api key configured'}\n"
             )
         cfg = fake_config()
         cfg["gemini"]["script"] = path
@@ -3714,8 +3749,10 @@ class PanelConsultTests(unittest.TestCase):
         self.assertIn("FAKE GEMINI ANSWER", answers["gemini-api"]["answer"])
         self.assertEqual(answers["gemini-api"]["route"], "api")
         self.assertEqual(answers["gemini-api"]["label"], "Gemini API")
-        # Perplexity answered through its fake server.
-        self.assertEqual(answers["perplexity"]["status"], "ok")
+        # Perplexity answered through its fake MCP server: text
+        # present, status unverified (FIX-084 -- that route cannot
+        # prove delivery, so it never counts as a consensus voice).
+        self.assertEqual(answers["perplexity"]["status"], "unverified")
         self.assertIn("FAKE PPLX ANSWER", answers["perplexity"]["answer"])
         # ChatGPT's seat is present with its honest outcome (no CDP in
         # the fake config): a seat that cannot speak is reported, never
