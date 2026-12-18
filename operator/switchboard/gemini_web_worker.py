@@ -76,6 +76,7 @@ import operator as _stdlib_operator  # noqa: F401, E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import the_operator  # noqa: F401, E402  (shim: registers the operator/ package under this name)
+from the_operator.rpc_frames import validate_frame  # noqa: E402
 from the_operator.switchboard.gemini_web import PlaywrightGeminiSession  # noqa: E402
 
 # One request line past this size is a garbled stream, not a request:
@@ -397,7 +398,7 @@ def _serve_stdio(holder, lifecycle=None):
         # whose own req.get("id") re-raised inside the handler — and
         # the worker died on one wrong-shaped line. Past this point
         # the whole loop may assume req is a dict.
-        if not isinstance(req, dict):
+        if not validate_frame(req, kind="op")["ok"]:
             _log_dropped_frame(req, line)
             continue
         try:
@@ -505,7 +506,7 @@ def _serve_socket(holder, sock_path, lifecycle=None):
                         # already degrades to the ok:False "unknown
                         # op" envelope — and gating op=None would
                         # change that envelope observable.)
-                        if not isinstance(req, dict):
+                        if not validate_frame(req, kind="op")["ok"]:
                             _log_dropped_frame(req, raw)
                             continue
                     except Exception:

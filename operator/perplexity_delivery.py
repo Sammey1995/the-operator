@@ -83,34 +83,55 @@ the classification fields are the contract.
 import re
 import unicodedata
 
-# The missing-payload claim family: the seat asserts the consult's
-# materials were not provided. Anchored to claims about the
-# BRIEF/PAYLOAD/ATTACHMENT of this consult — a substantive answer
-# that notes a genuinely absent appendix mid-analysis ("the brief
-# does not give the price") is a content observation, not this
-# family; the patterns below key on the seat denying it received
-# the material at all.
-_MISSING_PATTERNS = (
-    re.compile(r"(you|the user) (did(n'?t| not)|never) (provide|include|attach|send|share|give)", re.I),
-    re.compile(r"no (brief|payload|document|attachment|file|context|material) (was )?(provided|included|attached|shared|given)", re.I),
-    re.compile(r"(brief|payload|document|attachment) (was )?(not|never) (provided|included|attached|shared|given)", re.I),
-    re.compile(r"i (don'?t|do not) (see|have) (the|any|a) (brief|payload|document|attachment|attached)", re.I),
-    re.compile(r"without (the|access to the) (actual )?(brief|payload|document|content|material)", re.I),
-    re.compile(r"(please|kindly) (provide|share|attach|upload) (the|your) (brief|payload|document|file|material)", re.I),
-    re.compile(r"no (information|content|details) (was|were) provided", re.I),
-    re.compile(r"the (brief|payload|prompt|question) (is|seems|appears) (missing|empty|absent)", re.I),
+from .answer_guards import (
+    bounded_classifier_match,
+    classifier_clause_present,
+    normalize_classifier_text,
 )
 
+# The missing-payload claim family. FIX-055 finding 1: this was
+# unbounded and unanchored, pattern 1 had NO object ("you didn't
+# provide a price" discarded a 1,963-char analysis), and quoted or
+# negated claims counted. Now every pattern names the payload object,
+# matches go through the shared bounded rule (short anywhere; long
+# only a STRONG denial framing the opening; quoted/negated/prompt-echo
+# never), and a buried clause in a long answer is a flag
+# (missing_payload_clause), not a discard. Weak shapes (a request for
+# material, "without the brief") classify only short answers: asking
+# for a next round's document is compatible with answering this one.
+_PAYLOAD_OBJECT = r"(brief|payload|document|attachment|file|material|context|consult|prompt|question)"
+_MISSING_STRONG = (
+    re.compile(r"(you|the user) (did(n'?t| not)|never) (provide|include|attach|send|share|give)[^.!?]{0,30}?\b" + _PAYLOAD_OBJECT + r"\b", re.I),
+    re.compile(r"no " + _PAYLOAD_OBJECT + r" (was )?(provided|included|attached|shared|given)", re.I),
+    re.compile(r"\b(brief|payload|document|attachment) (was )?(not|never) (provided|included|attached|shared|given)", re.I),
+    re.compile(r"i (don'?t|do not) (see|have) (the|any|a) (brief|payload|document|attachment|attached)", re.I),
+    re.compile(r"the (brief|payload|prompt|question) (is|seems|appears) (missing|empty|absent)", re.I),
+)
+_MISSING_WEAK = (
+    re.compile(r"without (the|access to the) (actual )?(brief|payload|document|content|material)", re.I),
+    re.compile(r"(please|kindly) (provide|share|attach|upload) (the|your) (brief|payload|document|file|material)", re.I),
+    # "No information was provided." is a claim; "...about the PSU
+    # wattage" is a content observation naming one absent datum.
+    re.compile(r"no (information|content|details) (was|were) provided(?!\s+(about|on|regarding|for)\b)", re.I),
+)
+_MISSING_PATTERNS = _MISSING_STRONG + _MISSING_WEAK
 
-def claims_missing_payload(answer):
-    """True when the answer denies receiving the consult's payload.
-    Whole-answer oriented (the incident claims were the answer's
-    framing, not a passing clause), but pattern-matched anywhere:
-    a seat that opens with the claim and then answers partially has
-    still built its answer on the claim, and the record must say
-    so."""
-    text = answer or ""
-    return any(p.search(text) for p in _MISSING_PATTERNS)
+
+def claims_missing_payload(answer, prompt=None):
+    """True when the answer, as an act, denies receiving the payload
+    (bounded rule above). A long answer with one such clause buried
+    in it does NOT claim this; see missing_payload_clause_present."""
+    text = normalize_classifier_text(answer)
+    return bounded_classifier_match(
+        text, _MISSING_PATTERNS, strong_patterns=_MISSING_STRONG,
+        prompt=normalize_classifier_text(prompt) if prompt else None) is not None
+
+
+def missing_payload_clause_present(answer):
+    """Flag tier: a claim-shaped clause exists somewhere, however
+    buried. Rides along for the scorer; never discards by itself."""
+    return classifier_clause_present(normalize_classifier_text(answer),
+                                     _MISSING_PATTERNS)
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +161,7 @@ WALL_MIN_COVERAGE = 0.90
 # the normalization is fixed, so any change to normalize_wall_text
 # or to the phrase families bumps these versions, and the evidence
 # recorded with a detection names the versions that produced it.
-NORMALIZER_VERSION = 1
+NORMALIZER_VERSION = 2  # FIX-055: curly quotes + markdown emphasis folded
 WALL_PHRASE_SET_VERSION = 1
 
 # Zero-width and format characters are stripped before matching:
@@ -163,7 +184,10 @@ def normalize_wall_text(text):
     whitespace runs to single spaces, and drop trailing
     punctuation (walls are scraped with and without their final
     period depending on the render)."""
-    text = unicodedata.normalize("NFKC", text or "")
+    # Shared FIX-055 folding first (curly apostrophes defeated
+    # "You've reached your limit"; **emphasis** defeated the wall),
+    # then the wall-specific steps below.
+    text = normalize_classifier_text(text)
     text = text.translate(_ZERO_WIDTH)
     text = " ".join(text.casefold().split())
     return text.strip(" .!…")
@@ -242,8 +266,17 @@ def _match_phrase_family(normalized, phrases):
             return (phrase, "exact", False)
     for phrase in phrases:
         if normalized.startswith(phrase):
+            rest = normalized[len(phrase):]
+            if rest[:1].isalnum():
+                continue  # "sign up to continued" is not the phrase
             coverage = len(phrase) / len(normalized)
-            if coverage >= WALL_MIN_COVERAGE:
+            # FIX-055: 90% of a 19-char phrase allowed ~2 extra chars,
+            # so "Sign up to continue. It's free." -- the exact
+            # boilerplate-appended wall this tier exists for -- was
+            # only suspected. A small ABSOLUTE boilerplate allowance
+            # fixes that without admitting diluted prose: the proven
+            # diluted case carries ~65 extra chars and stays weak.
+            if coverage >= WALL_MIN_COVERAGE or len(rest.strip(" .!")) <= 24:
                 return (phrase, "prefix", False)
             return (phrase, None, True)
     return None
@@ -259,7 +292,7 @@ def _anchored_weak_match(normalized, phrases):
     if not normalized:
         return None
     for phrase in phrases:
-        if normalized.startswith(phrase):
+        if normalized.startswith(phrase) and not normalized[len(phrase):len(phrase)+1].isalnum():
             return phrase
     return None
 
@@ -317,11 +350,17 @@ def detect_access_block(answer, prompt=None, signed_in=None, page_signals=None):
     # "sign in" language; classifying it as an auth wall would
     # send the owner to sign in when the fix is challenge
     # handling). These fire regardless of the text rule.
-    if signals.get("challenge"):
+    # FIX-055 finding 8: a page signal is not unconditional. A long,
+    # chrome-bearing answer is a finished answer whatever a title/body
+    # keyword scan thought it saw (a thread ABOUT Cloudflare challenges
+    # carries those words); the signal yields and normal screening runs.
+    # Short or chrome-less text keeps the original signal-first rule.
+    _finished_long = len(normalized) > 800 and signals.get("answer_chrome") is True
+    if signals.get("challenge") and not _finished_long:
         evidence["fired"] = "page_signal"
         return {"kind": "access_blocked", "subtype": "challenge",
                 "evidence": evidence}
-    if signals.get("consent_wall"):
+    if signals.get("consent_wall") and not _finished_long:
         evidence["fired"] = "page_signal"
         return {"kind": "access_blocked", "subtype": "consent",
                 "evidence": evidence}
@@ -339,7 +378,11 @@ def detect_access_block(answer, prompt=None, signed_in=None, page_signals=None):
         weak_phrase = None
     if limit_match and limit_match[0] in norm_prompt:
         limit_match = None
-    prompt_about_auth = any(term in norm_prompt for term in _PROMPT_AUTH_TERMS)
+    # Word boundaries (FIX-055): "count logins per day" is not a prompt
+    # about logging in; substring matching said it was.
+    prompt_about_auth = any(
+        re.search(r"\b" + re.escape(term) + r"\b", norm_prompt)
+        for term in _PROMPT_AUTH_TERMS)
 
     # The composite DOM gate (adopted verbatim): not signed-in,
     # an auth CTA/modal in the response region, and no
@@ -377,15 +420,12 @@ def detect_access_block(answer, prompt=None, signed_in=None, page_signals=None):
             evidence["fired"] = "text_weak"
             return {"kind": "suspected", "subtype": "auth_wall",
                     "evidence": evidence}
-        if prompt_about_auth and not dom_gate:
-            # The prompt itself concerned sign-in flows, so a
-            # wall-shaped answer may be a legitimate quote. The
-            # raised bar: classification needs the DOM half too;
-            # text alone is the soft tier here.
-            evidence["fired"] = "text_prompt_anchored"
-            return {"kind": "suspected", "subtype": "auth_wall",
-                    "evidence": evidence}
         if signed_in is True:
+            # FIX-055: checked BEFORE prompt-anchoring. A prompt merely
+            # containing "login" used to demote an exact guest wall from
+            # a signed-in session to suspected, suppressing the broken-
+            # extraction error this category exists to surface. (A prompt
+            # containing the phrase itself already voided the match.)
             # A guest wall from a demonstrably signed-in session:
             # the signals contradict — an ERROR, not a wall (see
             # the module docstring). Checked before the DOM gate:
@@ -393,6 +433,14 @@ def detect_access_block(answer, prompt=None, signed_in=None, page_signals=None):
             # this into auth_wall either.
             evidence["fired"] = "text_signed_in_conflict"
             return {"kind": "conflict", "subtype": "auth_wall",
+                    "evidence": evidence}
+        if prompt_about_auth and not dom_gate:
+            # The prompt itself concerned sign-in flows, so a
+            # wall-shaped answer may be a legitimate quote. The
+            # raised bar: classification needs the DOM half too;
+            # text alone is the soft tier here.
+            evidence["fired"] = "text_prompt_anchored"
+            return {"kind": "suspected", "subtype": "auth_wall",
                     "evidence": evidence}
         if signed_in is False:
             evidence["fired"] = "text"
@@ -488,8 +536,11 @@ def classify_perplexity_answer(answer, delivery_verified, is_refusal=False,
 
     base = {"answer_class": "genuine", "access_subtype": None,
             "wall_evidence": suspected["evidence"] if suspected else None,
-            "wall_suspected": suspected is not None}
-    if claims_missing_payload(answer):
+            "wall_suspected": suspected is not None,
+            # Flag, not discard (FIX-055): a buried claim clause in a
+            # long standing answer stays visible to the scorer.
+            "missing_payload_clause": missing_payload_clause_present(answer)}
+    if claims_missing_payload(answer, prompt=prompt):
         base["answer_class"] = "missing_payload_claim"
         if delivery_verified:
             return {"outcome": "false_missing_payload",

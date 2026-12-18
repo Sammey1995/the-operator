@@ -417,13 +417,29 @@ class MarionetteGeminiSession:
                 routing="in-process MarionetteGeminiSession._ensure_session",
             )
             if self._session_factory is not None:
-                self._session = self._session_factory()
+                candidate = self._session_factory()
             else:
-                self._session = MarionetteSession(
+                candidate = MarionetteSession(
                     host=self.host, port=self.port, log=self.log,
                     timeout_s=self.command_timeout_s,
                 )
-            self._session.open()
+            # FIX-058 (Dec 17, 2026): cache ONLY after open() succeeds.
+            # Assigning self._session first meant a failed open (Firefox
+            # down, "maximum active sessions", hello garbage) was cached
+            # for the process lifetime: every later call reused the
+            # unopened object and failed session-less even after Firefox
+            # recovered, and no except clause downstream covered every
+            # failure type. A failed candidate is closed best-effort and
+            # forgotten, so the next call retries from scratch.
+            try:
+                candidate.open()
+            except BaseException:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+                raise
+            self._session = candidate
         return self._session
 
     def open(self):
@@ -961,7 +977,7 @@ class MarionetteGeminiSession:
         # as a dead daemon while it is still running (verified live
         # on the Laptop VM guest, Dec 2 2026).
         started = time.time()
-        budget = timeout_s + _ASK_BUDGET_SLACK_S
+        budget = float(timeout_s)  # FIX-086: timeout_s is the TOTAL deadline; the old +90 slack is exactly the live overrun (120s cap -> 228s). Send/reload phases spend from it
         # A fresh ask gets a fresh rollback re-send allowance (see
         # _await_turn_answer): the counter lives on the session
         # because _ask_once and its wait are separate calls, but
@@ -971,7 +987,15 @@ class MarionetteGeminiSession:
             remaining = budget - (time.time() - started)
             if remaining <= 15:
                 break
-            wait_s = min(_ROUND_ONE_WAIT_CAP_S, remaining) if round_no == 1 else remaining
+            # FIX-086 reserve: round 1 may not eat the whole total
+            # deadline, or the live-turn wait and any legitimate
+            # reload round have nothing left (the old +90 slack was
+            # that reserve, added OUTSIDE the cap).  A generating
+            # turn keeps its live wait below, so slow-but-alive asks
+            # lose nothing; a dead one leaves time to act.
+            reserve = min(90.0, max(15.0, budget * 0.25))
+            wait_s = (min(_ROUND_ONE_WAIT_CAP_S, max(15.0, remaining - reserve))
+                      if round_no == 1 and remaining > 30 else remaining)
             answer = self._ask_once(prompt, wait_s, reload_first=(round_no == 2))
             if answer:
                 return answer
@@ -1014,6 +1038,20 @@ class MarionetteGeminiSession:
                     answer = self._await_response(10, self._last_baseline)
                     if answer:
                         return answer
+                if self._last_turn_started and not getattr(self, '_last_rollback_proven', False):
+                    # FIX-096 idempotency: round 1's turn VERIFIABLY
+                    # posted and no answer could be collected.  The
+                    # send may have committed server-side with the read
+                    # failing, so a reload-and-resend would duplicate
+                    # the turn and could bind the wrong answer.
+                    # Ambiguous/committed = fail closed, never a blind
+                    # resend.  (A turn that never started, and a proven
+                    # rollback with the draft restored verbatim, keep
+                    # their existing recovery paths -- those are proof
+                    # of NON-delivery, which is what makes them safe.)
+                    self.log("gemini-marionette: round 1 turn started but no answer was collectable; NOT resending (duplicate-turn guard)")
+                    self._drain_send_capture("ask_return") if hasattr(self, "_drain_send_capture") else None
+                    return ""
                 self.log("gemini-marionette: ask round 1 produced no answer; reloading the app and retrying")
         return ""
 
@@ -1049,6 +1087,7 @@ class MarionetteGeminiSession:
         # previous ask must never protect a round that posted
         # nothing.
         self._last_turn_started = False
+        once_started = time.time()  # FIX-086: send phases spend from this round budget
         if reload_first:
             self._reload()
         self._goto_app()
@@ -1133,6 +1172,9 @@ class MarionetteGeminiSession:
         # never answer. _await_turn_answer polls the rollback
         # signature between bounded slices of the ordinary wait and
         # re-sends the restored draft when the signature is proven.
+        # What navigation/fill/send/turn-proof already spent is gone
+        # from the wait: the round budget is total, not wait-only.
+        timeout_s = max(5.0, float(timeout_s) - (time.time() - once_started))
         answer = self._await_turn_answer(timeout_s, baseline, prompt, editor)
         if not answer:
             self.log("gemini-marionette: ask turn started but no response text stabilized")
@@ -1814,6 +1856,7 @@ class MarionetteGeminiSession:
             baseline = self._resend_after_rollback(prompt, editor)
             if baseline is None:
                 return ""
+            self._last_rollback_proven = False  # a send is live again
             # The re-send is a brand-new send: if IT is rolled
             # back, that lands fast (the same ~seconds as the
             # original), so the slice growth restarts with it.

@@ -23,9 +23,11 @@ import os
 import time
 
 try:
-    from .profile_guard import assert_dedicated_profile, assert_profile_free
+    from .profile_guard import (assert_dedicated_profile,
+                                assert_profile_free, cmdline_exe_candidates)
 except ImportError:  # direct-module import (no package context)
-    from profile_guard import assert_dedicated_profile, assert_profile_free
+    from profile_guard import (assert_dedicated_profile,
+                               assert_profile_free, cmdline_exe_candidates)
 
 # FIX-010 (Dec 15, 2026): the sync-in-async guard and the one
 # sanctioned sync Playwright start live in playwright_guard.py — the
@@ -46,6 +48,15 @@ except ImportError:  # direct-module import (no package context)
         SyncPlaywrightAlreadyActiveError,
         start_sync_playwright,
     )
+
+# FIX-048 (Dec 17, 2026): the X-display check is shared with the
+# Perplexity seat (common.py) instead of copied per engine — this
+# module's Dec 2, 2026 stale-socket fix was never ported to the other
+# copy, which is exactly the drift one implementation prevents.
+try:
+    from .common import ensure_xvfb_display, x_socket_live
+except ImportError:  # direct-module import (no package context)
+    from common import ensure_xvfb_display, x_socket_live
 
 APP_URL = "https://gemini.google.com/app"
 
@@ -212,10 +223,55 @@ _RESPONSE_TEXT_JS = """(sels) => {
     // turn's primes list). _await_response additionally gates on
     // the pre-send snapshot, so even this last element is only
     // accepted when it belongs to the new turn.
+    //
+    // FIX-088 (Dec 18, 2026): chrome is excluded by PROVENANCE, never
+    // by deleting a string. Both Gemini seats leaked a stray
+    // "Muse Panel Dev" Gem chip mid-answer; deleting that exact
+    // text would also delete it from a consult ABOUT the Operator
+    // where the model legitimately quotes it. So: prefer the answer
+    // CONTENT node inside the response (the chip lives outside it),
+    // and when chrome-shaped nodes sit inside, serialize a clone
+    // with those NODES removed. Quoted text is a text node in a
+    // paragraph and survives; a chip/button/toolbar node does not.
     const els = document.querySelectorAll(sels.join(","));
     if (!els.length) return "";
-    const el = els[els.length - 1];
-    return (el.innerText || el.textContent || "").trim();
+    let el = els[els.length - 1];
+    const content = el.querySelector(
+        ".model-response-text, message-content");
+    if (content) el = content;
+    const CHROME = "button, [role='button'], mat-chip, mat-chip-set, " +
+        "[class*='chip'], [class*='gem-'], [class*='toolbar'], " +
+        "[class*='action'], [data-test-id*='gem'], " +
+        "[data-test-id*='chip'], svg, mat-icon";
+    // Clone-serialize ONLY when chip/gem/toolbar chrome is actually
+    // present: an ordinary answer with a code-copy button keeps the
+    // browser's own innerText (list numbering and all), exactly as
+    // before -- the fix must not reformat every healthy answer.
+    const TRIGGER = "mat-chip, mat-chip-set, [class*='chip'], " +
+        "[class*='gem-'], [class*='toolbar'], [data-test-id*='gem'], " +
+        "[data-test-id*='chip']";
+    if (!el.querySelector(TRIGGER)) {
+        return (el.innerText || el.textContent || "").trim();
+    }
+    const clone = el.cloneNode(true);
+    for (const node of clone.querySelectorAll(CHROME)) node.remove();
+    // Detached clones have no layout, so innerText loses block
+    // breaks; serialize by walking, breaking lines at block tags.
+    const BLOCK = new Set(["P","DIV","LI","UL","OL","H1","H2","H3",
+        "H4","H5","H6","PRE","BLOCKQUOTE","TR","TABLE","SECTION",
+        "ARTICLE","BR","HR"]);
+    let out = "";
+    const walk = (node) => {
+        if (node.nodeType === 3) { out += node.textContent; return; }
+        if (node.nodeType !== 1) return;
+        const block = BLOCK.has(node.tagName);
+        if (block && out && !out.endsWith("\n")) out += "\n";
+        for (const child of node.childNodes) walk(child);
+        if (block && !out.endsWith("\n")) out += "\n";
+        if (node.tagName === "TD" || node.tagName === "TH") out += " ";
+    };
+    walk(clone);
+    return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }"""
 
 _RESPONSE_COUNT_JS = """(sels) => {
@@ -1365,57 +1421,30 @@ class PlaywrightGeminiSession:
     @staticmethod
     def _x_socket_live(sock_path):
         """True when an X server actually accepts on the socket; a
-        stale socket file left by a dead server refuses the connect."""
-        import socket as socket_mod
-
-        try:
-            sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
-            sock.settimeout(2)
-            sock.connect(sock_path)
-            sock.close()
-            return True
-        except OSError:
-            return False
+        stale socket file left by a dead server refuses the connect.
+        Delegates to common.x_socket_live (FIX-048, Dec 17, 2026):
+        the probe moved to the shared module so Perplexity runs the
+        identical check, and this name stays because the offline
+        suites and older callers know it here."""
+        return x_socket_live(sock_path)
 
     def _ensure_display(self):
-        """Same pattern as the Perplexity adapter: a visible browser needs
-        a live X socket; start Xvfb when the configured DISPLAY has none.
-        (Display server only — sign-in and browsing stay the owner's.)"""
-        display = self.env.get("DISPLAY") or os.environ.get("DISPLAY", "")
-        if self.headless or not display.startswith(":"):
-            return
-        num = display[1:].split(".")[0]
-        sock_path = f"/tmp/.X11-unix/X{num}"
-        if os.path.exists(sock_path):
-            if self._x_socket_live(sock_path):
-                return
-            # A leftover socket file from a dead X server fools the
-            # existence check, and the browser then launches against
-            # a display that is not there (verified live on the
-            # tablet, Dec 2 2026: the X99 server had died hours
-            # earlier, its socket file remained, and every headed
-            # launch failed). Clear the stale files and fall through
-            # to the Xvfb start.
-            self.log(f"gemini-browser: stale X socket for {display}; clearing it and starting Xvfb")
-            for stale in (sock_path, f"/tmp/.X{num}-lock"):
-                try:
-                    os.unlink(stale)
-                except OSError:
-                    pass
-        import shutil
-        import subprocess
+        """A visible browser needs a live X socket; start Xvfb when
+        the configured DISPLAY has none. (Display server only —
+        sign-in and browsing stay the owner's.)
 
-        if not shutil.which("Xvfb"):
-            self.log(f"gemini-browser: no X socket for {display} and no Xvfb available")
+        FIX-048 (Dec 17, 2026): the work is common.ensure_xvfb_display,
+        shared with Perplexity — stale-socket clearing (this module's
+        Dec 2, 2026 tablet lesson) plus what neither copy had: the
+        Xvfb start is VERIFIED by polling the socket until it accepts
+        instead of sleeping a blind 1.5 s and hoping, so a slow phone
+        gets the time it needs, a fast machine stops paying for it,
+        and an instantly-dying Xvfb is logged instead of discovered
+        as a cryptic browser launch failure."""
+        display = self.env.get("DISPLAY") or os.environ.get("DISPLAY", "")
+        if self.headless or not isinstance(display, str) or not display.startswith(":"):
             return
-        self.log(f"gemini-browser: starting Xvfb on {display} (no live X socket found)")
-        subprocess.Popen(
-            ["Xvfb", display, "-screen", "0", "1440x900x24"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        time.sleep(1.5)
+        ensure_xvfb_display(display, self.log, "gemini-browser")
 
     def open(self):
         if self._ctx is not None:
@@ -1582,15 +1611,21 @@ class PlaywrightGeminiSession:
                     raw = fh.read()
             except OSError:
                 continue
-            parts = raw.split(b"\x00")
+            parts = [p.decode("utf-8", "replace")
+                     for p in raw.split(b"\x00") if p]
             if not parts:
                 continue
-            exe = parts[0].decode("utf-8", "replace")
             # The worker's own cmdline also names the profile (its
             # --profile argument); only a CHROMIUM executable counts —
             # the first cmdline field is the executable path for the
-            # browser's processes, python3 for the worker's.
-            if "chrom" not in os.path.basename(exe).lower():
+            # browser's processes, python3 for the worker's. Chrome
+            # rewrites that field into one space-joined process title,
+            # though (Dec 17, 2026, live Mint VM), and the basename of a
+            # whole title names no browser -- a still-dying Chrome read
+            # as already gone, which is exactly what this release check
+            # exists to prevent. cmdline_exe_candidates knows both shapes.
+            if not any("chrom" in os.path.basename(c).lower()
+                       for c in cmdline_exe_candidates(parts)):
                 continue
             if self.profile_dir.encode() in raw:
                 pids.append(int(entry))
@@ -2797,7 +2832,7 @@ class PlaywrightGeminiSession:
         # as a dead daemon while it is still running (verified live
         # on the Laptop VM guest, Dec 2 2026).
         started = time.time()
-        budget = timeout_s + _ASK_BUDGET_SLACK_S
+        budget = float(timeout_s)  # FIX-086: timeout_s is the TOTAL deadline; the old +90 slack is exactly the live overrun (120s cap -> 228s). Send/reload phases spend from it
         # A fresh ask gets a fresh rollback re-send allowance (see
         # _await_turn_answer): the counter lives on the session
         # because _ask_once and its wait are separate calls, but
@@ -2813,7 +2848,15 @@ class PlaywrightGeminiSession:
             remaining = budget - (time.time() - started)
             if remaining <= 15:
                 break
-            wait_s = min(_ROUND_ONE_WAIT_CAP_S, remaining) if round_no == 1 else remaining
+            # FIX-086 reserve: round 1 may not eat the whole total
+            # deadline, or the live-turn wait and any legitimate
+            # reload round have nothing left (the old +90 slack was
+            # that reserve, added OUTSIDE the cap).  A generating
+            # turn keeps its live wait below, so slow-but-alive asks
+            # lose nothing; a dead one leaves time to act.
+            reserve = min(90.0, max(15.0, budget * 0.25))
+            wait_s = (min(_ROUND_ONE_WAIT_CAP_S, max(15.0, remaining - reserve))
+                      if round_no == 1 and remaining > 30 else remaining)
             answer = self._ask_once(prompt, wait_s, reload_first=(round_no == 2))
             # The round has ended: close its send window here, at
             # the exact boundary (third layer). The live-turn wait
@@ -2886,6 +2929,20 @@ class PlaywrightGeminiSession:
                     if answer:
                         self._drain_send_capture("ask_return")
                         return answer
+                if self._last_turn_started and not getattr(self, '_last_rollback_proven', False):
+                    # FIX-096 idempotency: round 1's turn VERIFIABLY
+                    # posted and no answer could be collected.  The
+                    # send may have committed server-side with the read
+                    # failing, so a reload-and-resend would duplicate
+                    # the turn and could bind the wrong answer.
+                    # Ambiguous/committed = fail closed, never a blind
+                    # resend.  (A turn that never started, and a proven
+                    # rollback with the draft restored verbatim, keep
+                    # their existing recovery paths -- those are proof
+                    # of NON-delivery, which is what makes them safe.)
+                    self.log("gemini-browser: round 1 turn started but no answer was collectable; NOT resending (duplicate-turn guard)")
+                    self._drain_send_capture("ask_return") if hasattr(self, "_drain_send_capture") else None
+                    return ""
                 self.log("gemini-browser: ask round 1 produced no answer; reloading the app and retrying")
         self._drain_send_capture("ask_return")
         return ""
@@ -2928,6 +2985,7 @@ class PlaywrightGeminiSession:
         # previous ask must never protect a round that posted
         # nothing.
         self._last_turn_started = False
+        once_started = time.time()  # FIX-086: send phases spend from this round budget
         self._capture_event("round_start", reload_first=reload_first)
         if reload_first:
             # Drain BEFORE the reload: navigation invalidates the
@@ -3047,6 +3105,9 @@ class PlaywrightGeminiSession:
         # never answer. _await_turn_answer polls the rollback
         # signature between bounded slices of the ordinary wait and
         # re-sends the restored draft when the signature is proven.
+        # What navigation/fill/send/turn-proof already spent is gone
+        # from the wait: the round budget is total, not wait-only.
+        timeout_s = max(5.0, float(timeout_s) - (time.time() - once_started))
         answer = self._await_turn_answer(timeout_s, baseline, prompt, editor)
         if not answer:
             self.log("gemini-browser: ask turn started but no response text stabilized")
@@ -3128,6 +3189,11 @@ class PlaywrightGeminiSession:
             # stream too (a no-op when the diagnostic is off) so a
             # future capture can count how often the fast-fail
             # fired and what it did.
+            # FIX-096: a proven rollback is proven NON-delivery
+            # (bare app, generation cleared, draft verbatim), so it
+            # exempts the ask from the committed-but-unread
+            # no-resend guard -- until a re-send takes, below.
+            self._last_rollback_proven = True
             self._capture_event("rollback_detected",
                                 resends_used=self._rollback_resends_used)
             if self._rollback_resends_used >= _ROLLBACK_MAX_RESENDS:
@@ -3144,6 +3210,7 @@ class PlaywrightGeminiSession:
             baseline = self._resend_after_rollback(prompt, editor)
             if baseline is None:
                 return ""
+            self._last_rollback_proven = False  # a send is live again
             # The re-send is a brand-new send: if IT is rolled
             # back, that lands fast (the same ~seconds as the
             # original), so the slice growth restarts with it.

@@ -10,6 +10,7 @@ import os
 import time
 import urllib.request
 
+from ..answer_guards import guard_seat_answer
 from ..mcp_client import McpClient, McpError, McpTimeout
 from .common import looks_like_refusal, response
 
@@ -139,20 +140,40 @@ class ChatGPTEngine:
 
     def ask(self, prompt, new_chat=False, timeout_s=300):
         started = time.time()
-        ok, info = self.cdp_reachable()
+        # FIX-086: ONE total deadline for probe + client + new chat +
+        # send + any retry.  The old arithmetic gave the send tool the
+        # full timeout, the transport timeout+60, and a failed send a
+        # second full window -- a 300s cap that could run past 660s.
+        deadline = time.monotonic() + float(timeout_s)
+
+        def remaining():
+            return deadline - time.monotonic()
+
+        ok, info = self.cdp_reachable(timeout=max(0.5, min(5, remaining())))
         if not ok:
             return response(ENGINE, "unavailable", error=f"Chrome not reachable at {self.cdp_url} ({info}); browser is not up — v1 does not launch it", started=started)
         try:
             client = self._ensure_client()
+            if remaining() <= 1:
+                raise McpTimeout("deadline spent before send")
             if new_chat:
-                client.call_tool("chatgpt_new_chat", {}, timeout=60)
-            text = self._send(client, prompt, timeout_s)
-            if text.startswith("Tool execution failed"):
-                # Transient submission-verification failures happen when a
-                # send races page navigation (e.g. right after new_chat).
-                self.log("chatgpt send failed once; retrying after 3s")
-                time.sleep(3)
-                text = self._send(client, prompt, timeout_s)
+                client.call_tool("chatgpt_new_chat", {},
+                                 timeout=max(1.0, min(60, remaining() - 1)))
+            text = self._send(client, prompt, max(1.0, remaining()))
+            if text.startswith("Tool execution failed") and remaining() > 20:
+                # Retry ONLY a failure that proves nothing posted.  A
+                # submission-verification mismatch means a new user
+                # turn EXISTS (FIX-085): resending would duplicate the
+                # turn, so that family is never blind-retried here or
+                # in the vendored controller.  The retry spends from
+                # the same deadline, never a fresh window.
+                low = text.lower()
+                if "could not be verified" in low or "does not match" in low:
+                    self.log("chatgpt: submission unverified (a turn may exist); NOT resending")
+                else:
+                    self.log("chatgpt send failed once; retrying after 3s")
+                    time.sleep(min(3, max(0.0, remaining() - 10)))
+                    text = self._send(client, prompt, max(1.0, remaining()))
         except McpTimeout:
             self._drop_client()
             return response(ENGINE, "error", error=f"ChatGPT call timed out after {timeout_s}s", started=started)
@@ -164,24 +185,59 @@ class ChatGPTEngine:
             return response(ENGINE, "error", error=answer[:300], started=started)
         answer = self._strip_transcript_wrapper(answer, prompt)
         if not answer or answer == "No response received":
-            st = self.status()
+            # The diagnostic status probe only runs with time left: it
+            # can take 90s, and a diagnosis must not overrun the very
+            # deadline whose expiry it is explaining.
+            st = self.status() if remaining() > 30 else {"state": "error"}
             if st["state"] == "needs_signin":
                 return response(ENGINE, "needs_signin", error="No response and ChatGPT is not ready — sign-in likely required (the owner's manual step)", started=started)
             return response(ENGINE, "error", error="ChatGPT returned no response", started=started)
-        status = "refused" if looks_like_refusal(answer) else "ok"
-        return response(ENGINE, status, answer=answer, started=started)
+        # FIX-055 remainder (Dec 17, 2026): the defection/stub guards
+        # run here too, fail-closed and WITHOUT a guard retry -- a
+        # re-send posts another turn into a real conversation, so
+        # asking again is the driver's call (see guard_seat_answer).
+        # This route reports no truncation signal, so none is invented:
+        # a partial ChatGPT answer is not detectable at this seam.
+        guarded = guard_seat_answer(answer, prompt)
+        if guarded["action"] in ("defection", "stub"):
+            out = response(
+                ENGINE, "error",
+                error=(f"ChatGPT returned {'a generic defection' if guarded['action'] == 'defection' else 'a status-label stub'} "
+                       f"instead of an answer: {answer!r}"),
+                started=started)
+            out["failure"] = ("seat_error_boilerplate"
+                              if guarded["action"] == "defection" else "seat_ui_stub")
+            if guarded["action"] == "stub":
+                out["panel_status"] = "no_answer"
+            out["guard"] = guarded["guard"]
+            return out
+        status = ("refused" if guarded["action"] == "refusal"
+                  or looks_like_refusal(answer) else "ok")
+        out = response(ENGINE, status, answer=answer, started=started)
+        if guarded["action"] == "suspicious_short" and status == "ok":
+            out["substance_gate"] = "suspicious_short"
+            out["guard"] = guarded["guard"]
+        if guarded.get("warning") and status == "ok":
+            # Padded-label warning (FIX-055, Samuel Dec 17, 2026):
+            # visible at the top level, answer kept whole and still
+            # counted unless the driver refuses it.
+            out["suspicious_padded_label"] = True
+            out["warning"] = guarded["warning"]
+            out["guard"] = guarded["guard"]
+        return out
 
     def _send(self, client, prompt, timeout_s):
-        # Two different timeouts, deliberately: the tool's own timeout
-        # (capped at 600s, the server's practical ceiling) is what
-        # should report a slow answer, so the transport timeout is
-        # padded 60s beyond the caller's budget — if the transport
-        # fired first, the caller would get a bare MCP timeout and
-        # lose whatever the tool was about to say.
+        # Tool timeout inside transport timeout, BOTH inside the
+        # caller's remaining budget (FIX-086): the old +60 transport
+        # padding preserved the tool's own error wording by breaking
+        # the stated cap.  Reserving the last seconds for the tool to
+        # report keeps the wording AND the deadline.
+        budget = max(1.0, float(timeout_s))
         text, result = client.call_tool(
             "chatgpt_send_and_get_response",
-            {"message": prompt, "timeout": int(min(timeout_s, 600))},
-            timeout=timeout_s + 60,
+            {"message": prompt,
+             "timeout": int(max(1, min(budget - 5, 600)))},
+            timeout=budget,
         )
         text = (text or "").strip()
         if isinstance(result, dict) and result.get("isError") and not text.startswith("Tool execution failed"):

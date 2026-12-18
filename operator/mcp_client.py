@@ -11,6 +11,9 @@ import sys
 import threading
 import time
 
+from .rpc_frames import valid_id as _shared_valid_id
+from .rpc_frames import validate_frame
+
 
 def _valid_rpc_id(mid):
     # FIX-036 (Dec 15, 2026): a JSON-RPC id is valid iff it is a string
@@ -24,7 +27,7 @@ def _valid_rpc_id(mid):
     # used to MISDELIVER. Anything present-but-invalid is dropped by
     # the read loop; None never reaches this check (it is the
     # notification path, handled before it).
-    return isinstance(mid, str) or (isinstance(mid, int) and not isinstance(mid, bool))
+    return _shared_valid_id(mid)  # one copy: operator/rpc_frames.py
 
 
 class McpError(Exception):
@@ -196,7 +199,8 @@ class McpClient:
                     # letting it reach msg.get used to raise into the
                     # old outer handler, end the loop, and mass-fail
                     # every pending call under the false EOF cause.
-                    if not isinstance(msg, dict):
+                    frame = validate_frame(msg, kind="reply")
+                    if frame["reason"] == "non_object":
                         self._log_bad_frame("non-object", line, type(msg).__name__)
                         continue
                     mid = msg.get("id")
@@ -215,7 +219,7 @@ class McpClient:
                     # a live request. Both classes drop here. An id
                     # that passes the allowlist but matches nothing
                     # pending keeps the unknown-id drop below.
-                    if not _valid_rpc_id(mid):
+                    if frame["reason"] == "bad_id":
                         self._log_bad_frame("bad-id", line, type(mid).__name__)
                         continue
                     with self._lock:

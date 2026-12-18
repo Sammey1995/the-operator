@@ -17,8 +17,13 @@ same interface over Playwright:
     wait(ms)                        pause
 
 What the flow handles, per Sammey1995's spec:
-  * cookie-consent popups ("Before you continue to Google" / banner):
-    dismissed up front and whenever they reappear;
+  * cookie-consent walls ("Before you continue to Google" / banner):
+    NEVER clicked (Samuel's final call, Dec 17, 2026, 23:42 CST:
+    "no stop google consent clicking"). A detected wall stops the flow
+    at once with a named NEEDS_MANUAL result ("consent_wall: ...") so
+    Samuel clicks it himself if it appears — consent to cookies is the
+    account owner's choice, not a step automation may take on his
+    behalf, exactly as the Perplexity route already treated it;
   * the passkey interstitial ("Use your passkey to confirm it's really
     you"): Google tries to get ahead of the user with a passkey prompt —
     the flow clicks "Try another way" and then "Enter your password" so
@@ -52,7 +57,24 @@ NEEDS_CODE = "needs_code"
 NEEDS_MANUAL = "needs_manual"
 ERROR = "error"
 
-_CONSENT_LABELS = ("Accept all", "I agree", "Accept", "Reject all")
+# Named marker for the consent-wall manual step. It prefixes the
+# NEEDS_MANUAL detail rather than becoming a new status on purpose:
+# every existing caller already routes NEEDS_MANUAL to Samuel with the
+# detail intact (gemini_browser_engine.login), while a brand-new status
+# would fall through those callers' branches into a generic "error" —
+# the wall must arrive as a clear manual step, never as a failure.
+CONSENT_WALL = "consent_wall"
+
+# Consent-control labels, DETECTION ONLY. There is deliberately no list
+# of labels to click anywhere in this module anymore: the old
+# _CONSENT_LABELS click list was deleted outright (Dec 17, 2026) so no
+# future edit can quietly re-wire a dismissal — re-adding consent
+# clicking would have to be written from scratch, against Samuel's
+# recorded call. "accept" alone is included only in combination with
+# cookie/consent wording (see _consent_wall_present), because Google's
+# banner variant offers a bare "Accept", while "accept" by itself also
+# appears in ordinary sign-in prose.
+_CONSENT_CONTROLS = ("accept all", "reject all", "i agree", "accept")
 _PASSKEY_MARKERS = ("passkey", "security key", "face, fingerprint")
 _MANUAL_MARKERS = (
     "not a robot",
@@ -105,14 +127,38 @@ class GoogleLoginFlow:
         except Exception:
             return ""
 
-    def _dismiss_consent(self):
-        text = self._text()
-        if "before you continue" in text or "accept all" in text or "cookies" in text:
-            if self.page.click_button(*_CONSENT_LABELS):
-                self.log("google-login: dismissed a cookie-consent popup")
-                self.page.wait(600)
-                return True
-        return False
+    def _consent_wall_present(self, text):
+        """True when the page is showing a Google cookie-consent wall.
+
+        Detection only — this method (and this module) has no consent
+        click path. The old dismissal fired on "cookies" alone, which
+        was tolerable when the consequence was one click attempt; now
+        the consequence is stopping sign-in for Samuel, so the test
+        must not fire on a footer cookie mention or ordinary prose:
+          * "before you continue" is Google's own consent-page title
+            ("Before you continue to Google") — unambiguous alone;
+          * a consent.google.com URL is the consent host itself;
+          * otherwise cookie/consent wording AND a consent control
+            label must appear together — a banner always carries both,
+            while a mention of cookies without a control is not a wall
+            blocking anyone, and "accept" without cookie wording is
+            ordinary sign-in text.
+        Text-only is the page interface's limit (no DOM here), so a
+        wall rendered without these words would be missed — it then
+        presents as an unrecognized screen and the flow still stops
+        NEEDS_MANUAL rather than guessing. Failing to NAME a wall is
+        acceptable; clicking one never is."""
+        if "before you continue" in text:
+            return True
+        try:
+            url = self.page.url() or ""
+        except Exception:
+            url = ""
+        if "consent.google.com" in url:
+            return True
+        return ("cookies" in text or "consent" in text) and any(
+            label in text for label in _CONSENT_CONTROLS
+        )
 
     def _at_code_screen(self, text):
         # Grouping is pinned with explicit parentheses (and binds
@@ -164,8 +210,22 @@ class GoogleLoginFlow:
             if self.is_done():
                 self._pending_code_mode = None
                 return LoginResult(OK, "signed in")
-            self._dismiss_consent()
             text = self._text()
+
+            # Consent wall, before every other branch — including the
+            # password fill. A banner can sit beside a usable sign-in
+            # form, and filling credentials around it would be treating
+            # Samuel's consent choice as an obstacle to route past; his
+            # call (Dec 17, 2026) is that the wall is reported plainly
+            # and he clicks it himself. Checking here, every step, also
+            # covers a wall that appears mid-flow, not just up front.
+            # Nothing is clicked, filled, or submitted on this screen.
+            if self._consent_wall_present(text):
+                self.log("google-login: cookie-consent wall present; stopping for Samuel (consent is never clicked)")
+                return LoginResult(
+                    NEEDS_MANUAL,
+                    f"{CONSENT_WALL}: Google presented a cookie-consent wall — consent is never clicked automatically; click it yourself in the browser window, then run the sign-in again",
+                )
 
             # Password step FIRST: Google's password page can itself
             # carry a passkey upsell ('Select "Try another way" to use

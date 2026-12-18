@@ -47,6 +47,8 @@ import secrets
 import time
 from datetime import datetime
 
+from .provenance import record_is_eligible
+
 RECORD_SCHEMA = "the-operator/panel-record/1"
 VERDICT_SCHEMA = "the-operator/judge-verdict/1"
 
@@ -193,6 +195,88 @@ def _answer_parts(value):
     return str(value), "ok", None
 
 
+# -- Truncated-answer gating (Samuel, Dec 17, 2026) -------------------------
+# A truncated answer (FIX-069's flag: the provider stopped mid-answer --
+# MAX_TOKENS, SAFETY, RECITATION) is INCOMPLETE: never a vote, never an
+# agreement, never support. The ask status stays in the fixed STATUSES
+# vocabulary ("ok", the ask succeeded); "incomplete" is the round-record
+# panel_status, the same precedent as a UI stub's "no_answer", and the
+# truncated flag rides beside it. There is no consensus tally in this
+# program (Decision 4 -- the operator carries rounds), so enforcement
+# is here, at the one consumer that could manufacture agreement from a
+# partial, plus consensus_eligible_seats() for a driver tallying by
+# hand. Only the Gemini API route reports a truncation signal today;
+# ChatGPT/Perplexity report none, and none is invented for them -- but
+# any seat whose record carries the flag is gated identically, so a
+# future signal needs no new policy.
+
+def answer_is_incomplete(value):
+    """True when a record answer is truncated/incomplete, by any of the
+    spellings the record can carry (flag, panel_status, or a round
+    status already mapped to "incomplete")."""
+    return isinstance(value, dict) and bool(
+        value.get("truncated") is True
+        or value.get("panel_status") == "incomplete"
+        or value.get("status") == "incomplete")
+
+
+def _latest_answers(rounds):
+    """Each seat's LAST record entry. Latest decides eligibility: a
+    seat whose final word was cut off has no final position, whatever
+    an earlier round held, and a seat that completed a later round is
+    not punished for an earlier partial."""
+    latest = {}
+    for entry in rounds or []:
+        if isinstance(entry, dict):
+            latest.update(entry.get("answers") or {})
+    return latest
+
+
+def consensus_eligible_seats(rounds):
+    """Seats a consensus may count: latest answer complete, ok, and
+    non-empty. Refusals, errors, and incompletes are all out -- a
+    tally over anything else manufactures agreement."""
+    # One eligibility rule, shared with the seat gate
+    # (provenance.record_is_eligible): ok, complete, delivery not
+    # unverified, no stub/wall class.  A second copy here is exactly
+    # how FIX-084's fragment could be demoted at the seat and counted
+    # at the judge.  Suspicious stays eligible (Samuel, settled).
+    return [seat for seat, value in sorted(_latest_answers(rounds).items())
+            if record_is_eligible(value)]
+
+
+def answer_is_suspicious_padded_label(value):
+    """True when the record carries the FIX-055 padded-label warning,
+    by flag or by the warning object itself."""
+    if not isinstance(value, dict):
+        return False
+    warning = value.get("warning")
+    return bool(value.get("suspicious_padded_label") is True
+                or (isinstance(warning, dict)
+                    and warning.get("kind") == "suspicious_padded_label"))
+
+
+def suspicious_padded_label_seats(rounds):
+    """Seats whose latest answer is flagged suspicious (FIX-055,
+    Samuel Dec 17, 2026). They REMAIN consensus-eligible -- flagged
+    for the driver but still counted unless the driver refuses them --
+    so a tallying driver calls this beside consensus_eligible_seats()
+    and sees exactly which counted votes carry the warning."""
+    return sorted(seat for seat, value in _latest_answers(rounds).items()
+                  if answer_is_suspicious_padded_label(value))
+
+
+def _incomplete_seats(rounds):
+    # Support-refusal set: incomplete AND unverified/non-eligible
+    # answer-shaped seats.  A judge naming any of them as support
+    # ruled on a vote that does not exist (FIX-084/087/089), whatever
+    # the prompt labels said.
+    return {seat for seat, value in _latest_answers(rounds).items()
+            if isinstance(value, dict) and value.get("answer")
+            and not record_is_eligible(value)
+            and value.get("status") != "refused"}
+
+
 def build_judge_prompt(question, rounds, blind_seats=False):
     """Build the one judge prompt for a finished panel.
 
@@ -237,7 +321,64 @@ def build_judge_prompt(question, rounds, blind_seats=False):
         answers = entry.get("answers") or {}
         for seat in sorted(answers.keys()):
             answer, status, verdict = _answer_parts(answers[seat])
+            entry = answers[seat] if isinstance(answers[seat], dict) else {}
+            if entry.get("status") == "unverified" or entry.get("delivery_verified") is False:
+                # Unverified text is withheld from the JUDGE (it stays
+                # in the driver's record): fragments of a brief the
+                # seat may never have received can only poison a
+                # ruling, and naming the absence keeps it honest.
+                lines.append(
+                    f"{name(seat)} is UNVERIFIED (delivery/provenance "
+                    "not proven): its text is omitted here, it cast no "
+                    "vote, and it must not be named in SUPPORT.")
+                lines.append("")
+                continue
+            if answer_is_incomplete(answers[seat]) and entry.get("incomplete_reason") in (
+                    "missing_vote", "conditional_ballot_without_condition"):
+                # Whole prose, no ballot (FIX-087/089): SHOWN, labelled
+                # non-voting -- the panel's refinement was that an
+                # actionable objection must not vanish because its
+                # last line did.  Truncation below stays withheld.
+                lines.append(
+                    f"{name(seat)} is INCOMPLETE "
+                    f"({entry['incomplete_reason']}): the prose follows "
+                    "for its objections only; this seat cast no vote and "
+                    "must not be named in SUPPORT.")
+                lines.append(answer)
+                lines.append("")
+                continue
+            if answer_is_incomplete(answers[seat]):
+                # The partial text is WITHHELD, not merely labeled: a
+                # judge shown half an argument will weigh it however
+                # the label reads, and half an argument can point the
+                # opposite way from the finished one. The seat is
+                # named so its absence is honest, and support naming
+                # it is refused in run_judge regardless of this text.
+                finish = answers[seat].get("finish_reason")
+                lines.append(
+                    f"{name(seat)} is INCOMPLETE (answer truncated"
+                    + (f", finishReason: {finish}" if finish else "")
+                    + "): the partial text is omitted. This seat cast no "
+                    "vote, must not be named in SUPPORT, and must not be "
+                    "treated as agreeing or disagreeing with anything.")
+                lines.append("")
+                continue
             lines.append(f"{name(seat)} answered (status: {status}):")
+            if answer_is_suspicious_padded_label(answers[seat]):
+                # Kept, not withheld -- the opposite of truncation.
+                # Padding cannot be proven by text alone, so the
+                # judge sees the full text AND the suspicion, and
+                # weighs it with open eyes instead of either blindly
+                # counting a status label or losing a real answer.
+                warning = answers[seat].get("warning") or {}
+                basis = ", ".join(warning.get("basis") or []) or "padded label shape"
+                lines.append(
+                    f"SUSPICIOUS: {name(seat)}'s long text opens with a "
+                    f"status label and shows padding/structural signals "
+                    f"({basis}). It may be a padded UI label rather than "
+                    "an answer. The text is kept below; weigh it with "
+                    "caution and do not treat label boilerplate as a "
+                    "position.")
             lines.append(answer)
             if verdict:
                 lines.append(f"{name(seat)} verdict: {verdict}")
@@ -510,6 +651,15 @@ def run_judge(panel, question, rounds, seat="gemini", binding=False,
     if panel._disabled(seat):
         return unavailable("disabled in config")
 
+    if _latest_answers(rounds) and not consensus_eligible_seats(rounds):
+        # Nothing complete to rule on (all truncated/refused/failed):
+        # asking a judge anyway invites a ruling manufactured from
+        # absences. no_ruling with agreement=None is the honest shape,
+        # and no seat call is spent producing it.
+        return _base_verdict(
+            seat, route, model, binding, run_id, round_judged, "no_ruling",
+            reason=("no complete seat answers to judge (every seat is "
+                    "incomplete, refused, or failed)"))
     prompt = build_judge_prompt(question, rounds)
     started = time.time()
     try:
@@ -527,7 +677,11 @@ def run_judge(panel, question, rounds, seat="gemini", binding=False,
         else:  # chatgpt
             # A fresh chat, so the judge's deliberation neither
             # contaminates nor is contaminated by a contestant thread.
-            res = panel.ask_chatgpt(prompt, new_chat=True, timeout_s=timeout_s)
+            # Structure checks stand down: the prompt quotes records
+            # (VOTE lines included) while requesting a ruling, whose
+            # shape parse_judge_verdict judges below.
+            res = panel.ask_chatgpt(prompt, new_chat=True, timeout_s=timeout_s,
+                                    _check_structure=False)
     except Exception as exc:
         # Engines are built to return failure dicts rather than raise,
         # but a judge ask that raises must still produce an honest
@@ -540,6 +694,16 @@ def run_judge(panel, question, rounds, seat="gemini", binding=False,
         detail = (res.get("error") or res.get("status") or "no answer") if isinstance(res, dict) else "no answer"
         return unavailable(f"judge seat returned {detail}", elapsed)
 
+    if res.get("truncated"):
+        # The judge's own partial is incomplete too: a ruling cut off
+        # mid-thought must not enter the record because its VERDICT
+        # line happened to survive the cut.
+        verdict = _base_verdict(seat, route, model, binding, run_id,
+                                round_judged, "no_ruling",
+                                reason="the judge's reply was truncated (incomplete)",
+                                elapsed_s=elapsed)
+        verdict["raw_answer_sha256"] = hashlib.sha256(res["answer"].encode("utf-8")).hexdigest()
+        return verdict
     parsed = parse_judge_verdict(res["answer"], binding=binding)
     if parsed is None:
         verdict = _base_verdict(seat, route, model, binding, run_id,
@@ -552,6 +716,21 @@ def run_judge(panel, question, rounds, seat="gemini", binding=False,
         verdict["raw_answer_sha256"] = hashlib.sha256(res["answer"].encode("utf-8")).hexdigest()
         return verdict
 
+    named_incomplete = sorted(
+        {str(x).lower() for x in (parsed.get("support") or [])}
+        & {str(x).lower() for x in _incomplete_seats(rounds)})
+    if named_incomplete:
+        # Belt behind the prompt's braces: a judge that names an
+        # incomplete seat as support ruled on a vote that does not
+        # exist, so the ruling is refused whole rather than quietly
+        # edited into a different ruling nobody made.
+        verdict = _base_verdict(
+            seat, route, model, binding, run_id, round_judged, "no_ruling",
+            reason=("the judge named incomplete (truncated) seat(s) as "
+                    f"support: {', '.join(named_incomplete)}"),
+            elapsed_s=elapsed)
+        verdict["raw_answer_sha256"] = hashlib.sha256(res["answer"].encode("utf-8")).hexdigest()
+        return verdict
     verdict = _base_verdict(seat, route, model, binding, run_id,
                             round_judged, "ok", elapsed_s=elapsed)
     verdict.update(parsed)

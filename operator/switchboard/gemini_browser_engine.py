@@ -55,7 +55,8 @@ import threading
 import time
 import traceback
 
-from ..answer_guards import classify_gemini_answer, classify_ui_stub
+from ..answer_guards import (classify_gemini_answer, classify_ui_stub,
+                             padded_label_warning)
 from ..credentials import CredentialsError, generate_totp_code, load_credentials
 from .common import looks_like_refusal, response
 from .gemini_web import (
@@ -185,7 +186,7 @@ class _WorkerSession:
         return bool(self._call("signed_in", 180))
 
     def ask(self, prompt, timeout_s=300, model=None):
-        return self._call("ask", timeout_s + 120, prompt=prompt, timeout_s=timeout_s, model=model)
+        return self._call("ask", max(1.0, float(timeout_s)), prompt=prompt, timeout_s=max(1.0, float(timeout_s) - 5), model=model)  # FIX-086: transport IS the budget; inner reserves 5s to report, never +120 past the cap
 
     # FIX-003/FIX-011 guard probes (Dec 15, 2026): the engine's
     # read-side guards run in this process, but the page lives in
@@ -400,7 +401,7 @@ class _DaemonSession:
         return bool(self._call("signed_in", 180))
 
     def ask(self, prompt, timeout_s=300, model=None):
-        return self._call("ask", timeout_s + 120, retry=False, prompt=prompt, timeout_s=timeout_s, model=model)
+        return self._call("ask", max(1.0, float(timeout_s)), retry=False, prompt=prompt, timeout_s=max(1.0, float(timeout_s) - 5), model=model)  # FIX-086: see _WorkerSession.ask
 
     # FIX-003/FIX-011 guard probes (Dec 15, 2026): same proxy set as
     # _WorkerSession. start_fresh_conversation is side-effecting, so
@@ -1125,6 +1126,11 @@ class GeminiBrowserEngine:
         """
         is_hydrogen = isinstance(selection, str) and selection.startswith("hydrogen")
         current_delivery = str(delivery or "inline").lower()
+        # FIX-086: guard retries share the ask's ONE deadline.  Each
+        # retry used to receive the full timeout_s again, so a stub or
+        # defection retry could triple a seat's stated cap (Neon:
+        # 120s cap, 228.47s elapsed, live).
+        ask_deadline = time.monotonic() + float(timeout_s)
         guard_retries_used = 0
         stub_retries_used = 0
         delivery_retried = False
@@ -1149,7 +1155,17 @@ class GeminiBrowserEngine:
                     res["route"] = self._route_label()
                     return res
 
-            answer = session.ask(prompt, timeout_s=timeout_s, model=selection)
+            remaining = ask_deadline - time.monotonic()
+            if remaining <= 2:
+                res = response(
+                    ENGINE, "error",
+                    error=(f"Gemini web ask deadline spent ({timeout_s}s total, "
+                           "phase: guard retry) before another attempt"),
+                    started=started)
+                res["failure"] = "seat_deadline_exceeded"
+                res["route"] = self._route_label()
+                return res
+            answer = session.ask(prompt, timeout_s=remaining, model=selection)
             rollback_used = self._session_rollback_used(session)
             answer = (answer or "").strip()
             if not answer:
@@ -1165,6 +1181,11 @@ class GeminiBrowserEngine:
             # FIX-011 runs before the generic defection classifier on
             # Hydrogen: the incident text is a UI status label, not a
             # model refusal/defection, and it has its own accounting.
+            # Non-Hydrogen seats get the text-only classification for
+            # the padded-label WARNING only: expanding stub REJECTION
+            # beyond Hydrogen was never decided, but a warning the
+            # driver can see should not depend on which model ran.
+            stub = None if is_hydrogen else classify_ui_stub(answer)
             if is_hydrogen:
                 diag = self._session_diagnostics(session)
                 stub = classify_ui_stub(
@@ -1279,6 +1300,16 @@ class GeminiBrowserEngine:
                 "delivery": current_delivery,
                 "delivery_retried": delivery_retried,
             }
+            if stub and stub.get("suspicious_padded_label"):
+                # FIX-055 flag tier (Samuel, Dec 17, 2026): kept,
+                # counted, and visibly warned -- never retried or
+                # rejected on padding shape alone.
+                res["suspicious_padded_label"] = True
+                res["warning"] = padded_label_warning(stub["suspicious_basis"])
+                res["guard"]["warning"] = res["warning"]
+                self.log(
+                    "gemini-browser: suspicious padded label flagged "
+                    f"(basis={','.join(stub['suspicious_basis'])})")
             res["route"] = self._route_label()
             return res
 

@@ -48,7 +48,7 @@ import time
 
 from ..mcp_client import McpClient, McpError, McpTimeout
 from ..perplexity_delivery import classify_perplexity_answer
-from .common import looks_like_refusal, response
+from .common import ensure_xvfb_display, looks_like_refusal, response
 from .marionette_session import MarionetteUnavailable
 from .perplexity_marionette import (
     PerplexityAccessBlockedError,
@@ -78,7 +78,13 @@ def browser_launch_died(text):
         return True
     if "sigtrap" in low or "fd ownership" in low:
         return True
-    if "exitcode=133" in low or "exitcode: 133" in low or "exit code 133" in low:
+    # Exact 133 only (Dec 17, 2026, Bug Check+): plain substring tests
+    # also matched exitcode=1330 / "exit code 1337", so an unrelated
+    # process failure could engage the launch-death failsafe this
+    # detector is deliberately keyed to alone. (?!\d) refuses a longer
+    # number while keeping every previously accepted spelling and any
+    # following punctuation, whitespace, or end-of-string.
+    if re.search(r"(?:exitcode=133|exitcode: 133|exit code 133)(?!\d)", low):
         return True
     return False
 
@@ -247,33 +253,26 @@ class PerplexityEngine:
         """The server needs a visible display (Cloudflare blocks headless).
         If the configured DISPLAY has no live X socket and Xvfb is available,
         start one — the same thing the connector's own helper does. This is a
-        display server, not the browser; sign-in and browsing stay the owner's."""
+        display server, not the browser; sign-in and browsing stay the owner's.
+
+        FIX-048 (Dec 17, 2026): this used to be a private copy that
+        checked only that the socket FILE existed and then slept a
+        blind 1.5 s after starting Xvfb — so a dead server's leftover
+        socket suppressed the start entirely (the exact tablet
+        failure Gemini's copy was fixed for on Dec 2, 2026, never
+        ported here), and a slow or instantly-dying Xvfb was never
+        noticed. Both seats now call the one shared, verified
+        implementation in common.ensure_xvfb_display, so a display
+        fix cannot again land in only one of them."""
         if not self.cfg.get("ensure_display", True):
             return
         display = (self.cfg.get("env") or {}).get("DISPLAY", "")
-        if not display.startswith(":"):
+        # Config env values are strings in every sane install, but a
+        # numeric DISPLAY in a hand-edited file must degrade to "no
+        # local display to ensure", not an AttributeError mid-ask.
+        if not isinstance(display, str) or not display.startswith(":"):
             return
-        num = display[1:].split(".")[0]
-        socket_path = f"/tmp/.X11-unix/X{num}"
-        if os.path.exists(socket_path):
-            return
-        import shutil
-        import subprocess
-
-        if not shutil.which("Xvfb"):
-            self.log(f"perplexity: no X socket at {socket_path} and no Xvfb available")
-            return
-        self.log(f"perplexity: starting Xvfb on {display} (no live X socket found)")
-        subprocess.Popen(
-            ["Xvfb", display, "-screen", "0", "1440x900x24"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        # Give Xvfb a moment to actually create its socket: returning
-        # immediately would let the server launch against a display
-        # that does not exist yet and fail for a purely timing reason.
-        time.sleep(1.5)
+        ensure_xvfb_display(display, self.log, "perplexity")
 
     def _ensure_client(self):
         if self.client is not None and self.client.alive() and self._initialized:
@@ -331,8 +330,14 @@ class PerplexityEngine:
     def _call_with_failsafe(self, tool, args, timeout):
         """First tool call on a client, with one route switch if the call
         dies with the browser launch-death signature. Returns (text, result)
-        exactly like McpClient.call_tool and raises the same exceptions."""
+        exactly like McpClient.call_tool and raises the same exceptions.
+
+        FIX-086: `timeout` is a total budget for BOTH attempts.  The
+        route-switch retry used to receive the full timeout again, so
+        a launch-death doubled the seat's cap."""
+        deadline = time.monotonic() + float(timeout)
         client = self._ensure_client()
+        timeout = max(1.0, deadline - time.monotonic())
         text, result, exc = None, None, None
         try:
             text, result = client.call_tool(tool, args, timeout=timeout)
@@ -354,7 +359,8 @@ class PerplexityEngine:
                 raise exc
             return text, result
         client = self._ensure_client()
-        return client.call_tool(tool, args, timeout=timeout)
+        return client.call_tool(
+            tool, args, timeout=max(1.0, deadline - time.monotonic()))
 
     # -- status --------------------------------------------------------------
     def status(self):
@@ -510,20 +516,24 @@ class PerplexityEngine:
 
     def _ask_once(self, prompt, thread=None, advanced=False, timeout_s=300):
         started = time.time()
+        # FIX-086 total deadline: client startup spends from the same
+        # budget, and the tool call gets what remains -- never the
+        # old timeout+60 that turned a 300s cap into 365.98s live.
+        deadline = time.monotonic() + float(timeout_s)
         try:
             client = self._ensure_client()
         except Exception as exc:
             return response(ENGINE, "unavailable", error=f"server failed to start: {exc}", started=started)
         try:
             if thread:
-                text, result = self._call_with_failsafe("continue_thread", {"thread_url": thread, "query": prompt}, timeout=timeout_s + 60)
+                text, result = self._call_with_failsafe("continue_thread", {"thread_url": thread, "query": prompt}, timeout=max(1.0, deadline - time.monotonic()))
             elif advanced:
-                text, result = self._call_with_failsafe("search_advanced", {"query": prompt, "sources": ["web"]}, timeout=timeout_s + 60)
+                text, result = self._call_with_failsafe("search_advanced", {"query": prompt, "sources": ["web"]}, timeout=max(1.0, deadline - time.monotonic()))
             else:
-                text, result = self._call_with_failsafe("search", {"query": prompt}, timeout=timeout_s + 60)
+                text, result = self._call_with_failsafe("search", {"query": prompt}, timeout=max(1.0, deadline - time.monotonic()))
         except McpTimeout:
             self._drop_client()
-            return response(ENGINE, "error", error=f"Perplexity call timed out after {timeout_s}s", started=started)
+            return response(ENGINE, "error", error=f"Perplexity call timed out (total deadline {timeout_s}s, elapsed {round(time.time() - started, 2)}s, phase: tool call)", started=started)
         except Exception as exc:
             self._drop_client()
             low = str(exc).lower()
@@ -669,6 +679,16 @@ class PerplexityEngine:
         status = "refused" if looks_like_refusal(answer) else "ok"
         res = response(ENGINE, status, answer=answer, thread=out_thread, sources=sources, started=started)
         res.update(extras)
+        # Hybrid consent detection (Dec 18, 2026): a possible
+        # hookless wall found AFTER a short/suspicious answer rides
+        # on the record as flag_suspicious with its bounded DOM
+        # summary. The answer above stands exactly as classified --
+        # this flag is diagnosis captured for the day a real live
+        # wall interferes, never a reason to discard or block.
+        hookless = ctx.get("hookless_consent") or {}
+        if hookless.get("possible"):
+            res["flag_suspicious"] = "possible_hookless_consent_wall"
+            res["hookless_consent_diagnostic"] = hookless
         return res
 
     def close(self):

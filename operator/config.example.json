@@ -21,7 +21,7 @@
  },
  "gemini": {
   "browser": {
-   "_comment": "Browser backend: 'backend' is 'playwright' (the default — Chromium via Playwright, as always) or 'marionette' (Firefox over the Marionette protocol, via the 'marionette' host/port endpoint). Per-install choice; omitting 'backend' changes nothing.",
+   "_comment": "Browser backend: 'backend' is 'playwright' (the default — Chromium via Playwright, as always) or 'marionette' (Firefox over the Marionette protocol, via the 'marionette' host/port endpoint). Per-install choice; omitting 'backend' changes nothing. OPTIONAL headless (Dec 18, 2026): adding \"OPERATOR_PERPLEXITY_HEADLESS\": \"true\" to this section's 'env' runs the patched mcp browser windowless on THIS install only -- visible is the default, and it should be set only after a signed-in headless canary passes there (Cloudflare has blocked headless; sign-in needs a window).",
    "backend": "playwright",
    "env": {
     "DISPLAY": ":99"

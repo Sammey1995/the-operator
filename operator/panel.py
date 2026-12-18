@@ -26,7 +26,10 @@ log file (PANEL_LOG_FILE env, default <tempdir>/the-operator.log).
 """
 
 import argparse
+import copy
+import difflib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -40,6 +43,9 @@ if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
 from the_operator import ballots  # noqa: E402  (FIX-009 confirmation ballots)
+from the_operator import drift as drift_core  # noqa: E402  (FIX-097 alarms)
+from the_operator import provenance as provenance_core  # noqa: E402  (contract gate)
+from the_operator.rpc_frames import validate_frame  # noqa: E402  (shared frame rules)
 from the_operator import judge as judge_core  # noqa: E402
 from the_operator import seat_locks  # noqa: E402  (FIX-010 interlock)
 from the_operator.credentials import CredentialsError, load_credentials  # noqa: E402
@@ -188,6 +194,84 @@ def _liveness_path():
     )
 
 
+def _operator_state_dir():
+    """The fixed per-user state directory the seat locks live under
+    (FIX-072, Dec 17, 2026).
+
+    Why this exists, and why it reads almost no environment: the lock
+    directory used to be dirname(_liveness_path()) — so
+    PANEL_LIVENESS_FILE, PANEL_LOG_FILE, or TMPDIR/TEMP decided WHICH
+    lock a driver took. Proven: two Panels differing only in
+    PANEL_LIVENESS_FILE both held "chatgpt" at once, the FIX-010
+    corruption triggered by redirecting a diagnostic file, and a
+    long-lived server could move its own lock dir mid-life because
+    the liveness path resolves at call time. The default was a
+    generic /tmp/locks — pre-creatable or holdable by another local
+    user, and deletable by any temp cleaner, after which a second
+    driver flocks a fresh inode while the first still "holds" the
+    seat. A lock's identity must come from WHO is driving (the user
+    whose browser profiles these are), never from where their logs
+    go, so there is deliberately NO env override here, dedicated or
+    otherwise: an override set for the CLI and not the MCP server is
+    the same split wearing a deliberate-looking name. (Tests and
+    embedders that need isolation replace Panel._lock_base_dir, in
+    code, where the choice is visible.)
+
+    POSIX home comes from the password database, not $HOME, because
+    HOME is exactly the kind of variable launch environments rewrite
+    (services, cron, proot wrappers); the uid's real home is the
+    same however the driver was started. XDG_STATE_HOME is likewise
+    ignored on purpose — honouring it would let a per-launcher XDG
+    setting split the interlock again. On Windows LOCALAPPDATA is
+    the OS's own per-user state root (per-user ACLs included), not a
+    diagnostic knob; a missing/relative value falls back to the
+    profile's AppData\\Local rather than to anything temp.
+
+    Transition, reasoned rather than hoped: old code locks beside
+    its liveness file, new code locks here, so old and new drivers
+    running MIXED do not exclude each other — no in-code dual-lock
+    can fix that honestly, because the old location is env-dependent
+    and unknowable from here (and taking a guessed legacy lock would
+    let a diagnostic env var busy-DoS every seat). The move is
+    therefore a sync-phase rule: stop a machine's drivers, sync,
+    then start them — never run the two versions side by side on one
+    machine. seat_busy and status name the lock directory so a split,
+    if one ever happens, is diagnosable from the report alone."""
+    if sys.platform.startswith("win"):
+        root = os.environ.get("LOCALAPPDATA")
+        if not root or not os.path.isabs(root):
+            root = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(root, "the-operator")
+    home = None
+    try:
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        home = None
+    if not home or not os.path.isabs(home):
+        # No password entry (an odd container uid): expanduser is the
+        # remaining per-user answer. Still never the temp dir — a
+        # home we cannot name precisely beats a shared /tmp.
+        home = os.path.expanduser("~")
+    return os.path.join(home, ".local", "state", "the-operator")
+
+
+def _valid_epoch(value):
+    """A persisted epoch worth believing, else None (FIX-052).
+
+    bool is rejected before the numeric check because bool IS an int
+    (``true`` in a hand-edited/corrupt liveness file used to read as
+    epoch 1, "20804 d ago"), and NaN/infinity are rejected because
+    every comparison against NaN is False — it survived the
+    max()/truthiness checks downstream, rendered as "0 s ago", and
+    was re-saved as the invalid-JSON literal NaN forever. A bad
+    timestamp is unknown history, which the fail-open liveness
+    design already knows how to say; it is never a fact."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def _ago_text(seconds):
     """Compact age for liveness detail lines ('12 s', '5 min',
     '2.3 h', '3 d'). Ages are diagnostic prose, not data — the epoch
@@ -247,9 +331,9 @@ def _route_liveness(route, st, previous, now):
             signed_in, auth = None, "unknown"
     last_ready = None
     if isinstance(previous, dict):
-        prev_lr = previous.get("last_ready_at")
-        if isinstance(prev_lr, (int, float)):
-            last_ready = prev_lr
+        # FIX-052: _valid_epoch, not isinstance — see its docstring
+        # (NaN rendered "0 s ago" and re-saved itself; true was 1970).
+        last_ready = _valid_epoch(previous.get("last_ready_at"))
     if state == "ready":
         last_ready = now
     return {
@@ -342,39 +426,489 @@ DEFAULT_CONFIG = {
 }
 
 
+# -- config loading, fail-closed (FIX-047, Dec 17, 2026) --------------------
+#
+# What was wrong, proven in the Dec 17 heartbeat: a malformed config
+# file was merely LOGGED and loading fell through to the built-in
+# defaults — so one trailing comma silently re-enabled a Gemini seat
+# Samuel had disabled, on default paths, with nothing in the result
+# saying so. Beside it: "enabled": "false" (a string) is truthy, so
+# that spelling of "off" meant ON; {"gemini": "false"} crashed deep
+# in _disabled with an AttributeError naming neither the file nor
+# the key; and the merge was one level deep, so a partial
+# gemini.browser override (say, just the model) replaced the whole
+# browser section and dropped profile_dir and the DISPLAY env.
+#
+# The rules now, in order of what they protect:
+#
+# * A config file that EXISTS but cannot be read, parsed, or
+#   validated is a hard, loud ConfigError — never a quiet fall to
+#   defaults. Defaults are only for "no config anywhere", the
+#   legitimate fresh install. An explicitly set PANEL_CONFIG that
+#   does not exist is likewise an error: the operator named a file,
+#   and running some other configuration instead is the same silent
+#   substitution in a different costume. (Consequence to know when
+#   syncing: an install limping today on a malformed file will stop
+#   and say so until the file is fixed. That is the point — it was
+#   never running the configuration its owner wrote.)
+# * Known boolean keys are booleans, not truthiness. The spellings a
+#   hand-edited JSON file plausibly contains (true/false, "false",
+#   "no", "off", 0/1) are understood; anything else is a
+#   ConfigError naming the key, because guessing at "enabled":
+#   "banana" is how a disabled seat comes back.
+# * An engine section given as a bare boolean ({"gemini": false},
+#   {"gemini": "false"}) is the enabled shorthand — the only sane
+#   reading, and fail-closed for false. Other non-object known
+#   sections are ConfigErrors, here at load, not AttributeErrors
+#   three calls later.
+# * The merge is recursive for structural sections, so a partial
+#   override keeps the defaults it did not mention — with one
+#   deliberate exception: `env` and `models` replace WHOLESALE when
+#   present. They are owner-owned maps, not structure: an explicit
+#   "env": {} is how a Windows install (and the offline fakes) say
+#   "no DISPLAY", and recursively merging env would re-inject
+#   DISPLAY=:99 into installs that deliberately cleared it — a
+#   regression worse than the shallow-merge bug being fixed. A
+#   present env is the complete env, exactly as it behaved before.
+# * Unknown keys and sections pass through untouched (_comment,
+#   route-state files, future keys): validation guards the shapes
+#   the code depends on, it does not freeze the format.
+
+
+class ConfigError(Exception):
+    """A config file exists but must not be run: unreadable,
+    malformed, or invalid. Raised instead of falling back to
+    defaults (FIX-047) — the CLI prints it and exits 2, no seat
+    asked; programmatic callers get the same refusal as an
+    exception naming the file and the key."""
+
+
+# Engine/tool sections that accept the bare-boolean shorthand and
+# carry an "enabled" gate. panel/judge are known sections too, but
+# they have no enabled flag, so a boolean there is an error, not a
+# shorthand with an invented meaning.
+_ENGINE_SECTIONS = ("gemini", "chatgpt", "perplexity", "tokencrunch")
+_KNOWN_SECTIONS = _ENGINE_SECTIONS + ("panel", "judge")
+
+# Every config key the code reads as a boolean, by name, wherever it
+# structurally appears. env/models are never walked (see below), so
+# an environment variable that happens to be called "enabled" stays
+# the string its owner wrote.
+_BOOLEAN_KEYS = frozenset((
+    "enabled", "headless", "relogin_fallback",
+    "ensure_display", "binding", "worker_daemon",
+))
+
+# Structural sub-sections that must be objects when present: letting
+# a string through here only moves the crash into an engine.
+_DICT_KEYS = frozenset(("browser", "marionette"))
+
+# Owner-owned leaf maps: validated as objects, never walked, never
+# recursively merged (see the env reasoning in the block header).
+_LEAF_MAP_KEYS = frozenset(("env", "models"))
+
+_BOOL_STRINGS = {
+    "true": True, "yes": True, "on": True, "1": True,
+    "false": False, "no": False, "off": False, "0": False,
+}
+
+
+def _coerce_bool(value, where, source):
+    """One config boolean, understood or refused. bool is checked
+    before int because bool IS an int in Python, and only 0/1 count
+    as numbers here: "enabled": 2 is a typo to surface, not a
+    truthiness to exploit."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in _BOOL_STRINGS:
+        return _BOOL_STRINGS[value.strip().lower()]
+    raise ConfigError(
+        f"config {source}: {where} must be a boolean "
+        f"(true/false), got {type(value).__name__} {value!r:.60} — "
+        "refusing to guess, because guessing is how a disabled "
+        "seat comes back enabled")
+
+
+# FIX-052 (Dec 17, 2026): spellings that plainly MEAN a known boolean
+# key but are not it. These are warned about, never silently honored
+# and never silently ignored (see _warn_near_miss).
+_BOOLEAN_KEY_ALIASES = {"enable": "enabled", "is_enabled": "enabled",
+                        "disabled": "enabled", "disable": "enabled"}
+
+
+# Every key name the code reads inside a known section.  One list, so
+# near-miss detection and unknown-key warnings judge against the same
+# vocabulary; a new config key is added here in the same change that
+# reads it, or it will (correctly, loudly) warn as unknown.
+_KNOWN_CONFIG_KEYS = frozenset((
+    "enabled", "headless", "relogin_fallback", "ensure_display",
+    "binding", "worker_daemon", "script", "model", "models", "seats",
+    "seat", "browser", "marionette", "profile_dir", "env", "backend",
+    "host", "port", "command", "cwd", "cdp_url", "timeout_s",
+    "login_timeout_s", "command_timeout_s", "box_wait_s",
+    "editor_wait_s", "picker_wait_s", "picker_submenu_wait_s",
+    "poll_s", "probe_wait_s", "response_poll_s", "turn_started_s",
+    "relogin_cooldown_s", "relogin_state_file", "route_state_file",
+    "executable_path", "node", "override_stable_polls", "stable_polls",
+    "probe_phases", "worker_command", "worker_socket", "worker_user",
+    "chromium_args", "dead_seat_cooldown_s",
+))
+
+
+def _edit_distance_one(a, b):
+    """True for one insertion/deletion/substitution or one adjacent
+    transposition.  Deliberately NOT a general similarity score:
+    "enabld"/"modle" are typos a hard error should catch, while a
+    future key that merely resembles a known one must keep passing
+    with a warning -- distance one is where typo ends and vocabulary
+    begins, and a fuzzy threshold would drift with every new key."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if len(diff) == 1:
+            return True
+        return (len(diff) == 2 and diff[1] == diff[0] + 1
+                and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    i = 0
+    while i < len(short) and short[i] == long[i]:
+        i += 1
+    return short[i:] == long[i + 1:]
+
+
+def _check_near_miss(key, known, where, source, aliases=None):
+    """Near-miss of a known key = ConfigError; genuinely unknown =
+    loud warning (Dec 18, 2026 panel decision, FIX-047 follow-up).
+
+    History, so the hardening is not undone as over-strict: FIX-052
+    made {"Gemini": false} / {"Enabled": false} WARN, reasoning that
+    refusing to start over a capital letter strands installs.  The
+    Dec 18 review overturned that for near-misses specifically: a
+    warning in a log nobody reads still leaves the disabled seat
+    ENABLED, which is the exact harm FIX-047 exists to prevent, and
+    the detection already existed -- promoting it adds no new
+    heuristic risk.  Security/identity keys (enabled, profile_dir,
+    cdp_url, backend...) are in the known set, not exceptions.
+    Genuinely unknown keys still pass with a loud warning, because
+    uneven sync waves mean an older install legitimately meets a
+    newer config, and hard-erroring every unknown would break that.
+    Owner prose (_comment and friends) never reaches here.
+    """
+    if not isinstance(key, str) or key in known or key.startswith("_"):
+        return
+    folded = key.strip().lower()
+    meant = (aliases or {}).get(folded)
+    if meant is None:
+        meant = next((k for k in known if k.lower() == folded), None)
+    if meant is None and len(folded) >= 5:
+        # Distance-one only, and only for keys long enough that one
+        # edit is evidence ("env"/"cwd" neighbours are real words).
+        meant = next((k for k in sorted(known)
+                      if len(k) >= 5 and _edit_distance_one(folded, k.lower())),
+                     None)
+    if meant is not None:
+        raise ConfigError(
+            f"config {source}: {where} is a near-miss of the known key "
+            f"{meant!r} and would have NO effect (a seat disabled this "
+            f"way stays enabled) -- fix the spelling to {meant!r}; "
+            "refusing to run a configuration nobody quite wrote")
+    log(f"config WARNING {source}: {where} is not a known key and has "
+        "no effect in this version (a newer install may read it; "
+        "check the spelling if you meant a setting here)")
+
+
+# Old name kept as an alias: internal callers/tests that learned the
+# FIX-052 name still resolve, now to the hardened behaviour.
+_warn_near_miss = _check_near_miss
+
+def _coerce_timeout(value, where, source):
+    """A config timeout: a positive finite number of seconds, or a
+    ConfigError here at load. FIX-052: "timeout_s": "banana" used to
+    load clean and crash as a bare ValueError inside engine
+    construction, naming neither file nor key, and NaN (which Python's
+    json accepts) produced a deadline no comparison can ever reach.
+    A numeric STRING stays accepted — int("120") worked before, and
+    breaking a working install over quotes buys nothing. bool is
+    refused first: True is an int, and a one-second timeout is not
+    what anyone writing `true` meant."""
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            value = None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise ConfigError(
+            f"config {source}: {where} must be a positive number of "
+            f"seconds, got {value!r:.60}")
+    return int(value) if float(value).is_integer() else value
+
+
+def _normalize_mapping(mapping, path, source):
+    """Validate/coerce one structural config mapping in place,
+    recursing into structural sub-sections only. Called ONLY on known
+    sections (FIX-052, see _normalize_config), so an owner's
+    _comment/future section is never walked for boolean key names."""
+    for key, value in list(mapping.items()):
+        where = f"{path}.{key}" if path else str(key)
+        if isinstance(key, str) and key.startswith("_"):
+            # _comment and friends, at any depth: owner prose. A note
+            # like {"_comment": {"enabled": "see docs"}} must not be
+            # able to strand an install at validation time.
+            continue
+        # Judged against the WHOLE known vocabulary, not booleans
+        # only: "profil_dir" or "cdp_ur" silently falling back to a
+        # default profile/endpoint is the same harm as "enabld".
+        # *_timeout_s spellings are a family the code reads by suffix,
+        # so they are known by shape and never warned on.
+        if not (isinstance(key, str) and key.endswith("_timeout_s")):
+            _check_near_miss(key, _KNOWN_CONFIG_KEYS, where, source,
+                             aliases=_BOOLEAN_KEY_ALIASES)
+        if key in _LEAF_MAP_KEYS:
+            if not isinstance(value, dict):
+                raise ConfigError(
+                    f"config {source}: {where} must be an object, "
+                    f"got {type(value).__name__}")
+            continue  # leaf map: its contents are the owner's, verbatim
+        if key in _BOOLEAN_KEYS:
+            mapping[key] = _coerce_bool(value, where, source)
+        elif key == "timeout_s" or (isinstance(key, str)
+                                    and key.endswith("_timeout_s")):
+            mapping[key] = _coerce_timeout(value, where, source)
+        elif key == "command":
+            # An argv list, never a shell string: the engines index
+            # command[0] and exec the list, so a string "worked" only
+            # as its first character. Refuse it where the file and key
+            # can still be named.
+            if (not isinstance(value, list)
+                    or not all(isinstance(v, str) for v in value)):
+                raise ConfigError(
+                    f"config {source}: {where} must be a list of "
+                    f"strings (an argv), got {type(value).__name__}")
+        elif key in _DICT_KEYS and not isinstance(value, dict):
+            raise ConfigError(
+                f"config {source}: {where} must be an object, "
+                f"got {type(value).__name__}")
+        elif isinstance(value, dict):
+            _normalize_mapping(value, where, source)
+
+
+def _normalize_config(cfg, source):
+    """A validated deep copy of a config mapping (FIX-047). The copy
+    matters: normalization rewrites values (string booleans, the
+    section shorthand), and a caller's own dict — or a later Panel
+    built from it — must not be mutated behind its back."""
+    if not isinstance(cfg, dict):
+        raise ConfigError(
+            f"config {source}: top level must be a JSON object, "
+            f"got {type(cfg).__name__}")
+    cfg = copy.deepcopy(cfg)
+    for key in cfg:
+        # FIX-052: {"Gemini": false} is a well-formed unknown section
+        # that leaves Gemini on. Warn (see _warn_near_miss); the
+        # section itself still passes through untouched below.
+        _check_near_miss(key, _KNOWN_SECTIONS, str(key), source)
+    for name in _KNOWN_SECTIONS:
+        if name not in cfg or isinstance(cfg[name], dict):
+            continue
+        if name in _ENGINE_SECTIONS:
+            # {"gemini": false} / {"gemini": "false"}: the enabled
+            # shorthand. _coerce_bool refuses anything that is not
+            # recognizably a boolean, so {"gemini": "banana"} is a
+            # loud ConfigError, never a silently enabled seat.
+            cfg[name] = {"enabled": _coerce_bool(cfg[name], name, source)}
+        else:
+            raise ConfigError(
+                f"config {source}: {name} must be an object, "
+                f"got {type(cfg[name]).__name__}")
+    # FIX-052: walk the KNOWN sections only. The old whole-config walk
+    # contradicted this module's own "unknown keys pass through
+    # untouched" rule in the one direction that can strand an install:
+    # {"_comment": {"enabled": "see docs"}} and any future section
+    # carrying an "enabled" of its own shape were ConfigErrors, which
+    # the config-validation-first sync step would have hit on a
+    # harmless note. Validation guards the shapes THIS code depends
+    # on; everything else is the owner's.
+    for name in _KNOWN_SECTIONS:
+        if isinstance(cfg.get(name), dict):
+            _normalize_mapping(cfg[name], name, source)
+    seats = (cfg.get("panel") or {}).get("seats") \
+        if isinstance(cfg.get("panel"), dict) else None
+    if seats is not None:
+        # FIX-052: "seats": "chatgpt" (a string) silently meant all
+        # five seats — the opposite of the one seat its owner named.
+        # A non-list is refused; an EMPTY list is only warned about,
+        # because "no standing selection" is a plausible reading of
+        # [] and default_seats() already treats it that way.
+        if (not isinstance(seats, list)
+                or not all(isinstance(v, str) for v in seats)):
+            raise ConfigError(
+                f"config {source}: panel.seats must be a list of seat "
+                f"ids or null, got {seats!r:.60} — a bare string used "
+                "to silently mean the full default panel")
+        if not seats:
+            log(f"config WARNING {source}: panel.seats is [] — that "
+                "means no standing selection, so consults run the "
+                "full default panel; remove it or name the seats")
+    return cfg
+
+def _merge_config(base, override):
+    """Recursive structural merge of a user config over the defaults
+    (FIX-047). Dicts merge key by key so a partial section keeps
+    the defaults it did not mention; lists and scalars replace (a
+    command is one value, not a list to interleave); env/models
+    replace wholesale when present, for the reasons in the block
+    header — a present env is the complete env."""
+    for key, value in override.items():
+        if (key not in _LEAF_MAP_KEYS
+                and isinstance(value, dict)
+                and isinstance(base.get(key), dict)):
+            _merge_config(base[key], value)
+        else:
+            base[key] = copy.deepcopy(value)
+    return base
+
+
 def load_config():
-    candidates = [
-        os.environ.get("PANEL_CONFIG"),
-        os.path.join(_HERE, "config.json"),
-        os.path.join(os.path.expanduser("~/.config/the-operator"), "config.json"),
-    ]
+    explicit = os.environ.get("PANEL_CONFIG")
+    if explicit:
+        if not os.path.isfile(explicit):
+            # The operator NAMED this file. Running defaults (or a
+            # different install file) because the name was mistyped
+            # is the FIX-047 silent substitution, so it is refused
+            # the same way a malformed file is.
+            raise ConfigError(
+                f"PANEL_CONFIG names {explicit}, which does not exist — "
+                "refusing to run a different configuration than the "
+                "one that was named")
+        candidates = [explicit]
+    else:
+        candidates = [
+            os.path.join(_HERE, "config.json"),
+            os.path.join(os.path.expanduser("~/.config/the-operator"), "config.json"),
+        ]
     for path in candidates:
         if path and os.path.isfile(path):
             try:
-                with open(path, encoding="utf-8") as fh:
+                # utf-8-sig, not utf-8: a config hand-edited on
+                # Windows can carry a byte-order mark, and a BOM is
+                # not a typo worth refusing an install over (plain
+                # utf-8 files read identically under utf-8-sig).
+                with open(path, encoding="utf-8-sig") as fh:
                     cfg = json.load(fh)
-                # JSON round-trip = a deep copy: merging a user config
-                # must never mutate the module-level DEFAULT_CONFIG,
-                # or one Panel's config would leak into every later
-                # Panel in the same process (the MCP server is long-
-                # lived and builds Panels repeatedly).
-                merged = json.loads(json.dumps(DEFAULT_CONFIG))
-                for key, value in cfg.items():
-                    if isinstance(value, dict) and isinstance(merged.get(key), dict):
-                        merged[key].update(value)
-                    else:
-                        merged[key] = value
-                log(f"config loaded from {path}")
-                return _expand(merged)
             except Exception as exc:
-                log(f"config at {path} unreadable ({exc}); trying next")
+                # FIX-047: exists-but-unreadable is NOT "try the
+                # next, else defaults" any more. The file on disk
+                # is the owner's standing instruction (which seats
+                # are off, which profiles, which display); a typo
+                # in it must stop the run loudly, not quietly
+                # substitute a configuration nobody wrote.
+                raise ConfigError(
+                    f"config at {path} exists but cannot be read as "
+                    f"JSON ({exc}) — refusing to fall back to built-in "
+                    "defaults, which could re-enable a disabled seat; "
+                    "fix the file and re-run") from exc
+            cfg = _normalize_config(cfg, path)
+            # Deep copy before merging: a user config must never
+            # mutate the module-level DEFAULT_CONFIG, or one Panel's
+            # config would leak into every later Panel in the same
+            # process (the MCP server is long-lived and builds
+            # Panels repeatedly).
+            merged = _merge_config(copy.deepcopy(DEFAULT_CONFIG), cfg)
+            log(f"config loaded from {path}")
+            return _expand(merged)
     log("no config file found; using built-in defaults")
-    return _expand(json.loads(json.dumps(DEFAULT_CONFIG)))
+    return _expand(copy.deepcopy(DEFAULT_CONFIG))
+
+
+# -- provenance attestations, dead-seat breaker (Dec 18, 2026) --------------
+#
+# Each attestation is a route's OWN claim about what its machinery
+# enforces before it may return ok, basis and caveats included.  They
+# are adapters to the shared contract (operator/provenance.py), not a
+# rubber stamp: an explicit False in a result (delivery_verified,
+# truncated, its own provenance block) always overrides the standing
+# claim, and a route with no attestation here is unattested and never
+# counted.  Internals migrate to emitting per-ask stages when next
+# touched (panel decision); until then these claims must stay exactly
+# as strong as the code behind them -- note the caveats.
+
+def _route_attestation(engine, route, res=None):
+    res = res or {}
+    if engine == "gemini" and route == "api":
+        return {"auth": True, "verified_send": True, "bound_turn": True,
+                "positive_completion": not bool(res.get("truncated")),
+                "basis": "API request/response correlation; structured "
+                         "finish_reason (FIX-069). Truncation overrides."}
+    if engine == "gemini":  # browser / both
+        return {"auth": True, "verified_send": True, "bound_turn": True,
+                "positive_completion": True,
+                "basis": "signed-in probe before send; turn-started gate "
+                         "and pre-send baseline binding; stabilized "
+                         "response. Caveat: turn-started fails open when "
+                         "the turn list is unreadable, so this claim is "
+                         "the route's enforced standard, not per-ask proof."}
+    if engine == "chatgpt":
+        return {"auth": True, "verified_send": True, "bound_turn": True,
+                "positive_completion": True,
+                "basis": "vendored server verifies a new user turn "
+                         "(hash-matched where the UI allows reading it), "
+                         "binds exactly one presented assistant node "
+                         "(FIX-002/074), positive completion evidence. "
+                         "Think mode untouched."}
+    if engine == "perplexity":
+        # The result's delivery_verified decides the send leg (True on
+        # the Marionette read-back route, False on the MCP route that
+        # cannot see its composer).  No standing claim is made for it
+        # here, so a Perplexity result that forgets the field is
+        # unattested rather than believed.
+        return {"auth": True, "bound_turn": True,
+                "positive_completion": True,
+                "basis": "delivery_verified in the result is the send "
+                         "leg (Marionette composer read-back + submitted-"
+                         "question check; MCP route cannot verify and "
+                         "says False)."}
+    return None
+
+
+# Dead-seat circuit breaker (FIX-093): Neon returned no-answer three
+# batches running and every round paid its full timeout again.  Two
+# CONSECUTIVE no-answer/timeout failures open the breaker for a bounded
+# cooldown; a success (or any substantive outcome) clears it.  Two, not
+# one, because one slow round is weather and skipping a seat Samuel
+# asked for on weather would be its own dishonesty.  Consult-only: a
+# direct ask_seat/ask_* is an explicit probe and always runs, which is
+# also how a recovered seat proves itself before the cooldown ends.
+_DEAD_SEAT_FAILURES = ("seat_no_answer", "seat_deadline_exceeded")
+_DEAD_SEAT_THRESHOLD = 2
+_DEAD_SEAT_COOLDOWN_S = 20 * 60
+
+
+def _breaker_path():
+    # Beside the locks in the fixed per-user state dir: breaker state
+    # is about THIS user's seats, like lock identity (FIX-072), and a
+    # diagnostic env var must not split it.  Tests replace
+    # Panel._breaker_file in code, visibly.
+    return os.path.join(_operator_state_dir(), "seat-breaker.json")
+
 
 
 class Panel:
     def __init__(self, config=None):
-        self.config = config or load_config()
+        # FIX-047: a programmatic config gets the same validation as
+        # a file (string booleans, section shorthand, loud refusal
+        # of nonsense) — but NO default injection: partial configs
+        # are how tests and embedders say exactly what they mean,
+        # and merging defaults in would hand them DISPLAYs and
+        # profile paths they never asked for. An empty/None config
+        # still loads from disk, as it always has.
+        self.config = (_normalize_config(config, "Panel(config=...)")
+                       if config else load_config())
         self._engines = {}
         self._credentials = None
         self._credentials_error = None
@@ -384,7 +918,36 @@ class Panel:
         # acquisition per resource instead of re-acquiring — flock
         # on a second descriptor would refuse even its own process,
         # so re-acquisition must be detected, not attempted.
-        self._held_locks = {}
+        # FIX-052 (Dec 17, 2026): the registry records the OWNER
+        # THREAD beside each lock, and a mutex makes check-and-take
+        # atomic. Panel-wide with no owner, "already held" was read
+        # by ANY thread of this Panel as "mine, proceed" — and serve()
+        # spawns a thread per tools/call on ONE Panel, so two calls
+        # through the same MCP server drove ChatGPT/Perplexity
+        # simultaneously (proven: 2 concurrent engine asks; the first
+        # caller releasing also freed the OS lock mid-ask for a third
+        # process). That is the FIX-010 corruption shape inside one
+        # server: the file lock stopped other processes, nothing
+        # stopped this one. Reentrancy is now the owning thread's
+        # alone — the layered calls (consult -> ask_seat ->
+        # ask_chatgpt) all run on one thread, consults being
+        # sequential by design — and every other thread gets the same
+        # seat_busy another process would. This is the Gemini browser
+        # engine's RLock shape, applied at the interlock so all seats
+        # get it, not one engine.
+        self._held_locks = {}  # lock key -> (SeatLock, owner thread id)
+        self._held_locks_mutex = threading.Lock()
+        # FIX-072: the lock base is resolved ONCE, here, so nothing
+        # that happens to this process's environment afterwards can
+        # move a long-lived server's interlock mid-life (the old
+        # call-time liveness derivation could). See
+        # _operator_state_dir for why the anchor is the user, never
+        # a log/liveness/temp setting.
+        self._lock_base = _operator_state_dir()
+        # FIX-072: engine construction gets its own mutex (see
+        # _engine). RLock, not Lock, so a constructor that ever grows
+        # a call back into this Panel cannot self-deadlock it.
+        self._engines_mutex = threading.RLock()
 
     # -- Seat interlock (FIX-010, Dec 15, 2026) -------------------------
     #
@@ -400,7 +963,18 @@ class Panel:
     # answer. See operator/seat_locks.py for the lock mechanics.
 
     def _lock_base_dir(self):
-        return os.path.dirname(os.path.abspath(_liveness_path()))
+        # FIX-072: pinned at construction from _operator_state_dir —
+        # never the liveness/log/temp location again (see there).
+        # Kept a method because tests/embedders replace it per Panel
+        # for isolation, in code, where the choice is visible.
+        return self._lock_base
+
+    def _lock_dir_path(self):
+        """The actual locks/ directory, named in seat_busy and status
+        reports (FIX-072): if two drivers ever disagree about a seat,
+        the report itself must show whether they were even locking
+        in the same place."""
+        return os.path.join(self._lock_base_dir(), "locks")
 
     @staticmethod
     def _seat_lock_key(seat):
@@ -409,23 +983,103 @@ class Panel:
             return "gemini-browser" if spec.get("route") == "browser" else "gemini-api"
         return spec.get("engine") or seat
 
+    @staticmethod
+    def _engine_lock_keys(name):
+        """Every resource lock a whole-ENGINE operation may touch
+        (FIX-072). Gemini is both routes, in the same fixed order
+        ask_gemini takes them: its status can probe either route or
+        both and fall back between them, so locking only the route
+        it EXPECTS to probe would leave the fallback unlocked —
+        exactly the door this fix closes. ChatGPT and Perplexity are
+        one resource each."""
+        if name == "gemini":
+            return ("gemini-api", "gemini-browser")
+        return (name,)
+
     def _acquire_lock_key(self, key, consult_id=None):
-        """Acquire one lock key unless this Panel already holds it.
+        """Acquire one lock key unless THIS THREAD already holds it.
         Returns (acquired_by_me, busy_holder): (False, None) means
-        already held by this Panel (proceed — the outer layer owns
-        the lock); (False, holder) means another driver holds it."""
-        if key in self._held_locks:
-            return False, None
-        lock = seat_locks.SeatLock(self._lock_base_dir(), key, consult_id=consult_id)
-        if not lock.acquire():
-            return False, seat_locks._read_holder(lock.lock_path)
-        self._held_locks[key] = lock
-        return True, None
+        the calling thread already holds it (proceed — the outer
+        layer on this thread owns the lock); (False, holder) means
+        someone else holds it, whether another process or another
+        thread of this same Panel (FIX-052 — see the registry note in
+        __init__; "this Panel holds it" is never by itself a grant).
+
+        The mutex is held across the file-lock attempt on purpose:
+        the attempt is non-blocking (no wait_timeout at this layer),
+        so the critical section is one open+flock, and holding it is
+        what stops two threads both seeing the key free, one taking
+        the file lock and the other then reading the half-registered
+        state. A machinery error from acquire() propagates with the
+        registry untouched — nothing was registered yet — and the
+        multi-key callers below own releasing what THEY took."""
+        me = threading.get_ident()
+        with self._held_locks_mutex:
+            held = self._held_locks.get(key)
+            if held is not None:
+                lock, owner = held
+                if owner == me:
+                    return False, None
+                # Same busy shape as a foreign holder, so callers need
+                # no second vocabulary; the fields say plainly that
+                # the contender is a thread of this very server.
+                return False, {"pid": os.getpid(), "seat": key,
+                               "consult_id": lock.consult_id,
+                               "same_panel_thread": owner}
+            lock = seat_locks.SeatLock(self._lock_base_dir(), key, consult_id=consult_id)
+            if not lock.acquire():
+                return False, seat_locks._read_holder(lock.lock_path)
+            self._held_locks[key] = (lock, me)
+            return True, None
+
+    def _acquire_lock_keys(self, keys, consult_id=None):
+        """Take several lock keys, exception-safely (FIX-052).
+
+        Returns (acquired_keys, busy_by_key). The property that
+        matters is the failure one: if the machinery RAISES part-way
+        (ENOLCK on the second lock — a real path since FIX-045 stopped
+        calling broken machinery "contention"), every lock this call
+        took is released before the error propagates. The old loops
+        sat before their try/finally, so one transient lock-table
+        error leaked the earlier seats for the life of the MCP server:
+        every later driver told "busy" by a holder that had already
+        failed. Locks the calling thread already held are NOT in
+        acquired_keys and are never released here — an outer layer's
+        lock is that layer's to drop, error or not."""
+        acquired_keys = []
+        busy_by_key = {}
+        try:
+            for key in keys:
+                acquired, holder = self._acquire_lock_key(key, consult_id=consult_id)
+                if holder is not None:
+                    busy_by_key[key] = holder
+                elif acquired:
+                    acquired_keys.append(key)
+        except BaseException:
+            for key in acquired_keys:
+                self._release_lock_key(key)
+            raise
+        return acquired_keys, busy_by_key
 
     def _release_lock_key(self, key):
-        lock = self._held_locks.pop(key, None)
-        if lock is not None:
-            lock.release()
+        # FIX-072: unlock BEFORE the registry pop, both under the
+        # mutex. The old order (pop, then OS unlock outside it) had a
+        # proven window where another thread saw no owner, tried the
+        # file, found it still flocked, and got a spurious seat_busy
+        # — with the departing holder's metadata — for a seat that
+        # was being freed. Holding the mutex across the unlock costs
+        # one unlink+flock, the same order of work _acquire_lock_key
+        # already does under it; the pop stays in a finally so a
+        # raising release cannot leave a dead lock registered as
+        # held forever.
+        with self._held_locks_mutex:
+            held = self._held_locks.get(key)
+            if held is None:
+                return
+            try:
+                held[0].release()
+            finally:
+                self._held_locks.pop(key, None)
 
     def _seat_busy_result(self, seat, holder):
         """The explicit contention result: status seat_busy, the
@@ -441,6 +1095,7 @@ class Panel:
             "answer": None,
             "error": f"seat is in use by another driver (holder: {holder or 'unknown'})",
             "holder": holder or {},
+            "lock_dir": self._lock_dir_path(),
             "elapsed_s": 0.0,
             "model": spec.get("model"),
         }
@@ -450,22 +1105,45 @@ class Panel:
         # spawn subprocesses or a browser, so asking about one engine
         # must never pay the startup cost — or the failure modes — of
         # the others.
-        if name not in self._engines:
-            cfg = self.config.get(name, {})
-            cls = {
-                "gemini": GeminiEngine,
-                "gemini_browser": GeminiBrowserEngine,
-                "chatgpt": ChatGPTEngine,
-                "perplexity": PerplexityEngine,
-                "tokencrunch": TokenCrunchEngine,
-            }[name]
-            if name == "gemini_browser":
-                cfg = self.config.get("gemini", {})
-            self._engines[name] = cls(cfg, log)
-        return self._engines[name]
+        # FIX-072: check-then-set under a mutex. Unguarded, two
+        # threads on a fresh server (a status and an ask — serve()
+        # threads every call) both saw the cache empty, built TWO
+        # engines, and one was silently overwritten: its client/
+        # browser session leaked, never closed by close(), while its
+        # caller kept driving it outside every later lookup. One
+        # mutex for all engines, not one each: construction is a
+        # once-per-engine cost, and serializing those few moments is
+        # cheaper than reasoning about which pairs may race. A
+        # constructor that raises leaves the cache untouched, so the
+        # next caller retries cleanly instead of inheriting a
+        # half-built engine.
+        with self._engines_mutex:
+            if name not in self._engines:
+                cfg = self.config.get(name, {})
+                cls = {
+                    "gemini": GeminiEngine,
+                    "gemini_browser": GeminiBrowserEngine,
+                    "chatgpt": ChatGPTEngine,
+                    "perplexity": PerplexityEngine,
+                    "tokencrunch": TokenCrunchEngine,
+                }[name]
+                if name == "gemini_browser":
+                    cfg = self.config.get("gemini", {})
+                self._engines[name] = cls(cfg, log)
+            return self._engines[name]
 
     def _disabled(self, name):
-        return not self.config.get(name, {}).get("enabled", True)
+        # getattr, not self.config: FIX-072 asks this question on the
+        # consult path before any lock is taken, and a Panel assembled
+        # without a config (embedders stub the lock layer) must read
+        # as "nothing disabled", the same meaning a missing section
+        # has always had — not crash before it can ask anyone.
+        section = (getattr(self, "config", None) or {}).get(name)
+        # Normalization (FIX-047) guarantees a present known section
+        # is an object with a real boolean; a missing section keeps
+        # the historical meaning (enabled — partial configs name
+        # only what they override).
+        return not section.get("enabled", True) if isinstance(section, dict) else False
 
     # -- Gemini routing (GeminiUseAPI + GeminiRoute, in credentials.conf) ----
     def _load_panel_credentials(self):
@@ -762,7 +1440,16 @@ class Panel:
         forgotten, never raised into panel_status."""
         try:
             path = _liveness_path()
-            tmp = path + ".tmp"
+            # FIX-052: pid+thread in the temp name, like seat_locks.
+            # serve() threads calls and the liveness FILE is not under
+            # any seat lock (FIX-072 locks the seats a status probes,
+            # not this shared history — two statuses of different
+            # free seats still save concurrently), so one shared
+            # ".tmp" let two concurrent statuses
+            # interleave writes into the same file and rename a torn
+            # record into place (fail-open history loss, but free to
+            # not have).
+            tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(records, fh)
             os.replace(tmp, path)
@@ -798,10 +1485,13 @@ class Panel:
                 if not sep or eng != name or route in by_route or not isinstance(prev, dict):
                     continue
                 stale = dict(prev)
-                lr = stale.get("last_ready_at")
-                stale["last_ready_ago_s"] = (
-                    round(now - lr, 1) if isinstance(lr, (int, float)) else None
-                )
+                # FIX-052: scrub the persisted value itself, not just
+                # the derived age — the record is re-saved at the end
+                # of this call, and a NaN left in place would be
+                # written back as invalid JSON on every status forever.
+                lr = _valid_epoch(stale.get("last_ready_at"))
+                stale["last_ready_at"] = lr
+                stale["last_ready_ago_s"] = round(now - lr, 1) if lr else None
                 by_route[route] = stale
             # The seat-level sign-in axis is the browser seat's: it is
             # the only route with a session to be in or out of. (For
@@ -814,8 +1504,8 @@ class Panel:
             browser_fresh = "browser" in (route_statuses.get(name) or {})
             last_ready = None
             for rec in by_route.values():
-                lr = rec.get("last_ready_at")
-                if isinstance(lr, (int, float)) and (last_ready is None or lr > last_ready):
+                lr = _valid_epoch(rec.get("last_ready_at"))
+                if lr and (last_ready is None or lr > last_ready):
                     last_ready = lr
             state = entry.get("state", "error")
             parts = []
@@ -857,6 +1547,52 @@ class Panel:
             if self._disabled(name):
                 out[name] = {"engine": name, "state": "unavailable", "detail": "disabled in config", "elapsed_s": 0.0}
                 continue
+            # FIX-072: status TRY-locks the seat; it never probes one
+            # another driver holds, and never waits behind a consult
+            # either. Status is not read-only, which is why "just
+            # look" was never safe: ChatGPT/Perplexity status spawns
+            # and initializes the MCP client, Perplexity calls its
+            # server's login tool (a login window can open), both
+            # _drop_client() on a generic error — stopping the very
+            # client a concurrent ask on this Panel is using — and
+            # Gemini browser status opens the profile and can run the
+            # guarded re-login fallback. Proven: status ran every
+            # engine while seats were held, same Panel and foreign.
+            # So a busy seat reports seat_busy with the holder and NO
+            # probe (liveness below still attaches its persisted
+            # history, honestly aged, because no route was probed
+            # this call), and a free seat is probed under the lock so
+            # its mutations cannot land on anyone else's ask.
+            # Non-blocking throughout: a status that queued behind a
+            # five-minute consult would be useless as a readout, and
+            # the owner-thread rule means a caller that already holds
+            # the seat (a consult checking itself) probes under its
+            # own lock instead of deadlocking or busy-reporting
+            # itself. A lock-machinery error is an error entry, never
+            # a probe: unverifiable exclusion grants nothing.
+            try:
+                acquired_keys, busy_by_key = self._acquire_lock_keys(
+                    self._engine_lock_keys(name), consult_id="panel_status")
+            except Exception as exc:
+                out[name] = {"engine": name, "state": "error",
+                             "detail": f"seat lock machinery failed, seat not probed: {exc}",
+                             "lock_dir": self._lock_dir_path(), "elapsed_s": 0.0}
+                log(f"status {name}: error — {out[name]['detail']}")
+                continue
+            if busy_by_key:
+                # Gemini can be half-free (API free, browser held):
+                # hand the free half straight back — status must not
+                # squat on a route it is not going to probe.
+                for taken in acquired_keys:
+                    self._release_lock_key(taken)
+                holder = next(iter(busy_by_key.values()))
+                out[name] = {"engine": name, "state": "seat_busy",
+                             "detail": ("seat is in use by another driver; not probed "
+                                        f"(status never touches a held seat) — holder: {holder}"),
+                             "holder": holder, "lock_dir": self._lock_dir_path(),
+                             "elapsed_s": 0.0}
+                log(f"status {name}: seat_busy — {out[name]['detail']}")
+                continue
             try:
                 if name == "gemini":
                     out[name], route_statuses[name] = self._gemini_status_with_routes()
@@ -868,6 +1604,13 @@ class Panel:
                     route_statuses[name] = {"browser": out[name]}
             except Exception as exc:
                 out[name] = {"engine": name, "state": "error", "detail": f"status check raised: {exc}", "elapsed_s": 0.0}
+            finally:
+                for taken in acquired_keys:
+                    self._release_lock_key(taken)
+            # Named on every probed seat too (FIX-072), not only busy
+            # ones: comparing two drivers' status reports is how a
+            # lock-dir split gets spotted before it corrupts a round.
+            out[name]["lock_dir"] = self._lock_dir_path()
             log(f"status {name}: {out[name]['state']} — {out[name]['detail']}")
         # Liveness (measure 3) rides on the same probes: it adds no
         # engine calls of its own, so a pre-panel-round check costs
@@ -968,23 +1711,33 @@ class Panel:
         Gemini resource locks (browser profile + API seat), acquired
         in fixed order, for the whole ask. The routing logic itself
         is unchanged (see _ask_gemini_unlocked)."""
-        acquired_keys = []
-        for key in ("gemini-api", "gemini-browser"):
-            acquired, holder = self._acquire_lock_key(key)
-            if holder is not None:
-                for taken in acquired_keys:
-                    self._release_lock_key(taken)
-                return {"engine": "gemini", "status": "seat_busy", "failure": "seat_busy",
-                        "answer": None,
-                        "error": f"a Gemini route is in use by another driver (holder: {holder})",
-                        "holder": holder, "elapsed_s": 0.0}
-            if acquired:
-                acquired_keys.append(key)
+        # FIX-072: disabled BEFORE the locks, as ask_chatgpt and
+        # ask_perplexity always did. Locking first meant a disabled
+        # Gemini reported seat_busy instead of unavailable whenever
+        # anyone held a route, and briefly blocked a real driver
+        # for an ask that was never going to run. (The unlocked body
+        # keeps its own check: it is also reachable directly.)
+        if self._disabled("gemini"):
+            return {"engine": "gemini", "status": "unavailable", "answer": None, "error": "disabled in config", "elapsed_s": 0.0}
+        # FIX-052: through _acquire_lock_keys, so a machinery error on
+        # the second route releases the first instead of leaking it
+        # until the server dies (the old loop sat before the try).
+        acquired_keys, busy_by_key = self._acquire_lock_keys(
+            ("gemini-api", "gemini-browser"))
+        if busy_by_key:
+            for taken in acquired_keys:
+                self._release_lock_key(taken)
+            holder = next(iter(busy_by_key.values()))
+            return {"engine": "gemini", "status": "seat_busy", "failure": "seat_busy",
+                    "answer": None,
+                    "error": f"a Gemini route is in use by another driver (holder: {holder})",
+                    "holder": holder, "lock_dir": self._lock_dir_path(), "elapsed_s": 0.0}
         try:
-            return self._ask_gemini_unlocked(prompt, model=model, timeout_s=timeout_s)
+            res = self._ask_gemini_unlocked(prompt, model=model, timeout_s=timeout_s)
         finally:
             for key in acquired_keys:
                 self._release_lock_key(key)
+        return self._gated(res, prompt, "gemini")
 
     def _ask_gemini_unlocked(self, prompt, model=None, timeout_s=300):
         if self._disabled("gemini"):
@@ -1017,7 +1770,53 @@ class Panel:
         a real flow (google_login). ChatGPT and Perplexity sign in inside
         their own servers' browsers, which the operator does not drive — for
         them this reports their session state and whether credentials are
-        registered, and leaves the actual sign-in to Sammey1995 in that window."""
+        registered, and leaves the actual sign-in to Sammey1995 in that window.
+
+        FIX-072: login takes the seat lock outright. It used to take
+        none — proven running Gemini's login flow while another
+        driver held gemini-browser — and a sign-in is the most
+        exclusive act there is: it drives the very profile a
+        consult would be answering from, and for ChatGPT/Perplexity
+        even this verb's status probe can drop a concurrent ask's
+        client. Non-blocking like every other path: a held seat is
+        an explicit seat_busy the owner can act on, never a silent
+        queue behind a consult. The lock is held across a supervised
+        2FA prompt on purpose — the profile is mid-sign-in the whole
+        time, and other drivers get seat_busy rather than a
+        half-signed-in seat. Gemini locks only the browser resource:
+        the login flow never touches the API route, so an API ask
+        need not be refused for it (ask_gemini still excludes itself,
+        holding both)."""
+        if name not in ENGINES:
+            return {"engine": name, "action": "login", "status": "error",
+                    "detail": f"unknown engine: {name!r} (known: {', '.join(ENGINES)})",
+                    "elapsed_s": 0.0}
+        if self._disabled(name):
+            # Nothing will be touched, so nothing is locked (the
+            # FIX-072 disabled-first rule); the body keeps the exact
+            # disabled wording each engine has always returned.
+            return self._login_unlocked(name, supplied_code=supplied_code,
+                                        code_prompt=code_prompt)
+        key = "gemini-browser" if name == "gemini" else name
+        acquired, holder = self._acquire_lock_key(key, consult_id="login")
+        if holder is not None:
+            return {"engine": name, "action": "login", "status": "seat_busy",
+                    "failure": "seat_busy",
+                    "detail": (f"seat is in use by another driver (holder: {holder}); "
+                               "login not started — retry when the seat is free"),
+                    "holder": holder, "lock_dir": self._lock_dir_path(),
+                    "elapsed_s": 0.0}
+        try:
+            return self._login_unlocked(name, supplied_code=supplied_code,
+                                        code_prompt=code_prompt)
+        finally:
+            if acquired:
+                self._release_lock_key(key)
+
+    def _login_unlocked(self, name, supplied_code=None, code_prompt=None):
+        """login's body, for the lock-holding wrapper above (and its
+        disabled shortcut, which touches no seat). Never call this
+        on an enabled seat without the lock held."""
         if name == "gemini":
             if self._disabled("gemini"):
                 return {"engine": "gemini", "action": "login", "status": "unavailable", "detail": "disabled in config", "elapsed_s": 0.0}
@@ -1046,7 +1845,7 @@ class Panel:
             status = "needs_manual"
         return {"engine": name, "action": "login", "status": status, "detail": detail, "elapsed_s": 0.0}
 
-    def ask_chatgpt(self, prompt, new_chat=False, timeout_s=300):
+    def ask_chatgpt(self, prompt, new_chat=False, timeout_s=300, _check_structure=True):
         if self._disabled("chatgpt"):
             return {"engine": "chatgpt", "status": "unavailable", "answer": None, "error": "disabled in config", "elapsed_s": 0.0}
         # FIX-010: the direct ask verbs take the seat lock too (the
@@ -1056,12 +1855,13 @@ class Panel:
         if holder is not None:
             return {"engine": "chatgpt", "status": "seat_busy", "failure": "seat_busy",
                     "answer": None, "error": f"seat is in use by another driver (holder: {holder})",
-                    "holder": holder, "elapsed_s": 0.0}
+                    "holder": holder, "lock_dir": self._lock_dir_path(), "elapsed_s": 0.0}
         try:
             res = self._engine("chatgpt").ask(prompt, new_chat=new_chat, timeout_s=timeout_s)
         finally:
             if acquired:
                 self._release_lock_key("chatgpt")
+        res = self._gated(res, prompt, "chatgpt", check_structure=_check_structure)
         log(f"ask chatgpt -> {res['status']} ({res['elapsed_s']}s)")
         return res
 
@@ -1072,16 +1872,112 @@ class Panel:
         if holder is not None:
             return {"engine": "perplexity", "status": "seat_busy", "failure": "seat_busy",
                     "answer": None, "error": f"seat is in use by another driver (holder: {holder})",
-                    "holder": holder, "elapsed_s": 0.0}
+                    "holder": holder, "lock_dir": self._lock_dir_path(), "elapsed_s": 0.0}
         try:
             res = self._engine("perplexity").ask(prompt, thread=thread, advanced=advanced, timeout_s=timeout_s)
         finally:
             if acquired:
                 self._release_lock_key("perplexity")
+        res = self._gated(res, prompt, "perplexity")
         log(f"ask perplexity -> {res['status']} ({res['elapsed_s']}s)")
         return res
 
     # -- Panel seats + consult (Samuel, Dec 13, 2026) -------------------------
+
+    # -- contract gate + breaker plumbing --------------------------------
+
+    def _gated(self, res, prompt, engine, route=None, check_structure=True):
+        """Every seat/direct answer passes the shared provenance gate
+        exactly here, so no output path can forget it (Dec 18 panel:
+        gate mandatory NOW, internals migrated when touched)."""
+        if not isinstance(res, dict):
+            return res
+        return provenance_core.apply_provenance_gate(
+            res, prompt,
+            attestation=_route_attestation(engine, route or res.get("route"), res),
+            check_structure=check_structure)
+
+    def _breaker_file(self):
+        # Under the lock base, not a fixed path: in production that IS
+        # the per-user state dir, and an embedder/test that replaced
+        # _lock_base_dir for isolation gets isolated breaker history
+        # too -- offline fakes must never open a real seat's breaker.
+        return os.path.join(self._lock_base_dir(), "seat-breaker.json")
+
+    def _breaker_state(self):
+        try:
+            with open(self._breaker_file(), encoding="utf-8") as fh:
+                state = json.load(fh)
+            return state if isinstance(state, dict) else {}
+        except Exception:
+            # Unreadable breaker state means "no history", never a
+            # blocked consult: the breaker saves time, it does not
+            # guard safety, so it fails open like liveness.
+            return {}
+
+    def _breaker_save(self, state):
+        try:
+            path = self._breaker_file()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + f".tmp{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            os.replace(tmp, path)  # atomic: a torn file is no history
+        except Exception:
+            pass
+
+    def _breaker_cooldown_s(self):
+        value = self._panel_config().get("dead_seat_cooldown_s")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and math.isfinite(value) and value >= 0:
+            return float(value)
+        return _DEAD_SEAT_COOLDOWN_S
+
+    def _dead_seat_result(self, seat):
+        """The fail-fast result when `seat`'s breaker is open, else
+        None.  Named and dated, with the way out in the text: a silent
+        skip would look like the seat was never selected."""
+        if os.environ.get("PANEL_IGNORE_SEAT_BREAKER"):
+            return None
+        entry = self._breaker_state().get(seat) or {}
+        until = _valid_epoch(entry.get("open_until"))
+        if not until or time.time() >= until:
+            return None
+        spec = SEATS.get(seat) or {}
+        return {"seat": seat, "label": spec.get("label"),
+                "engine": spec.get("engine"), "status": "unavailable",
+                "panel_status": "no_answer", "failure": "seat_dead_cooldown",
+                "answer": None, "consensus_eligible": False,
+                "error": (f"{seat} failed no-answer/timeout "
+                          f"{entry.get('consecutive')} times running "
+                          f"(last: {entry.get('last_failure')}); failing "
+                          f"fast until {datetime.fromtimestamp(until).isoformat(timespec='seconds')} "
+                          "instead of paying its full timeout again. A "
+                          "direct ask always probes it; "
+                          "PANEL_IGNORE_SEAT_BREAKER=1 bypasses."),
+                "elapsed_s": 0.0, "model": None,
+                "breaker": {"open_until": until,
+                            "consecutive": entry.get("consecutive")}}
+
+    def _breaker_note(self, seat, res):
+        """Record one consult outcome.  Only no-answer/deadline count
+        toward opening: a refusal, sign-in wall, or busy seat is a
+        seat that ANSWERED the question of whether it is alive."""
+        state = self._breaker_state()
+        if res.get("failure") in _DEAD_SEAT_FAILURES or (
+                res.get("status") == "error" and res.get("deadline_exceeded")):
+            entry = state.get(seat) if isinstance(state.get(seat), dict) else {}
+            entry["consecutive"] = int(entry.get("consecutive") or 0) + 1
+            entry["last_failure"] = res.get("failure") or "deadline"
+            entry["last_at"] = time.time()
+            if entry["consecutive"] >= _DEAD_SEAT_THRESHOLD:
+                entry["open_until"] = time.time() + self._breaker_cooldown_s()
+            state[seat] = entry
+        elif seat in state and res.get("failure") != "seat_dead_cooldown":
+            del state[seat]
+        else:
+            return
+        self._breaker_save(state)
 
     def _panel_config(self):
         cfg = self.config.get("panel")
@@ -1141,7 +2037,12 @@ class Panel:
         another driver holds it, the result is an explicit
         seat_busy (see _seat_busy_result), not an ask attempt."""
         spec = SEATS.get(seat)
-        if spec is None:
+        if spec is None or self._disabled(spec["engine"]):
+            # FIX-072: disabled joins unknown on the no-lock side.
+            # The unlocked body answers unavailable without touching
+            # the seat, so locking first only misreported a held
+            # route as seat_busy and briefly blocked a real driver
+            # for an ask that was never going to run.
             return self._ask_seat_unlocked(seat, prompt, model=model, timeout_s=timeout_s)
         key = self._seat_lock_key(seat)
         acquired, holder = self._acquire_lock_key(key, consult_id=consult_id)
@@ -1149,10 +2050,23 @@ class Panel:
             log(f"ask seat {seat} -> seat_busy (lock {key} held by {holder})")
             return self._seat_busy_result(seat, holder)
         try:
-            return self._ask_seat_unlocked(seat, prompt, model=model, timeout_s=timeout_s)
+            res = self._ask_seat_unlocked(seat, prompt, model=model, timeout_s=timeout_s)
         finally:
             if acquired:
                 self._release_lock_key(key)
+        # FIX-093 recovery: a direct ask is the probe the breaker's
+        # own message promises.  Any substantive outcome (answer,
+        # refusal, wall -- anything but another no-answer) proves the
+        # seat alive and clears its cooldown at once; a dead outcome
+        # here does NOT count toward opening, because direct probes
+        # are how a human investigates and must stay free.
+        if res.get("failure") not in _DEAD_SEAT_FAILURES \
+                and res.get("status") not in ("seat_busy",):
+            state = self._breaker_state()
+            if seat in state:
+                del state[seat]
+                self._breaker_save(state)
+        return res
 
     def _ask_seat_unlocked(self, seat, prompt, model=None, timeout_s=300):
         """ask_seat's body, for callers that already hold the seat's
@@ -1170,6 +2084,16 @@ class Panel:
             }
         engine = spec["engine"]
         effective_model = self._seat_model(seat, model)
+        # FIX-086: timeout_s is the seat's TOTAL deadline.  Engines now
+        # spend every phase from this one budget (no +60/+120 transport
+        # padding, no slack added to response waits); this clock is the
+        # record's proof, and an overrun is named in the result instead
+        # of hidden inside elapsed_s.  One already-in-flight blocking
+        # transport command (a Marionette command, a browser click) can
+        # still finish after the deadline -- Python cannot safely kill
+        # it mid-profile -- so the bound is "no phase STARTS past the
+        # deadline", stated in the deadline block, not faked as exact.
+        seat_started = time.monotonic()
         if self._disabled(engine):
             res = {"engine": engine, "status": "unavailable", "answer": None,
                    "error": "disabled in config", "elapsed_s": 0.0}
@@ -1193,6 +2117,24 @@ class Panel:
         else:  # perplexity
             res = self.ask_perplexity(prompt, timeout_s=timeout_s)
         res = dict(res)
+        seat_elapsed = time.monotonic() - seat_started
+        overrun = max(0.0, seat_elapsed - float(timeout_s))
+        res["deadline"] = {"timeout_s": timeout_s,
+                           "elapsed_s": round(seat_elapsed, 2),
+                           "overrun_s": round(overrun, 2),
+                           "bound": "total; no phase starts past it, one "
+                                    "in-flight transport command may finish"}
+        if overrun > 1.0:
+            res["deadline_exceeded"] = True
+            if res.get("status") == "error" and not res.get("failure"):
+                res["failure"] = "seat_deadline_exceeded"
+            log(f"ask seat {seat}: DEADLINE exceeded by {overrun:.1f}s "
+                f"(timeout {timeout_s}s, elapsed {seat_elapsed:.1f}s)")
+        # The shared contract gate, on the seat path itself: direct
+        # ChatGPT/Perplexity asks arrive already gated (idempotent),
+        # Gemini seats are gated here.  No seat reaches a record
+        # without it.
+        res = self._gated(res, prompt, engine, route=spec.get("route"))
         res["seat"] = seat
         res["label"] = spec["label"]
         res["model"] = effective_model
@@ -1205,7 +2147,8 @@ class Panel:
         log(f"ask seat {seat} -> {res['status']} (route={res.get('route')}, model={effective_model}, {res['elapsed_s']}s)")
         return res
 
-    def panel_consult(self, prompt, seats=None, models=None, timeout_s=300):
+    def panel_consult(self, prompt, seats=None, models=None, timeout_s=300,
+                      on_seat=None, progress_file=None):
         """One round with the panel: the same prompt to every selected
         seat, each answer labeled by seat. NO cross-talk and NO
         consensus step — the seats never see each other, nothing is
@@ -1228,7 +2171,21 @@ class Panel:
         shape (one round, verdict None — nobody has judged anything),
         so a finished consult feeds panel_judge unchanged."""
         started = time.time()
-        chosen = list(seats) if seats else self.default_seats()
+        # FIX-072 shapes, all proven: seats="chatgpt" iterated the
+        # CHARACTERS c,h,a,t,g,p,t as seven unknown seats, and a
+        # duplicated seat was asked twice into one answers entry
+        # (the second silently overwriting the first, while 'seats'
+        # still listed both — a consult record that does not match
+        # what was asked). A bare string is one seat, the only sane
+        # reading at this layer; duplicates collapse to their first
+        # occurrence, so order — which the record promises — is the
+        # caller's, minus repeats.
+        if isinstance(seats, str):
+            seats = [seats]
+        chosen = []
+        for seat in (list(seats) if seats else self.default_seats()):
+            if seat not in chosen:
+                chosen.append(seat)
         models = models or {}
         # FIX-010: acquire ALL the consult's seat locks up front, in
         # a fixed (sorted lock-key) order, before asking anyone — a
@@ -1240,25 +2197,73 @@ class Panel:
         # the panel still speaks. Locks this Panel already holds
         # (an outer caller's) are left to that caller.
         consult_id = f"consult-{int(started)}-{os.getpid()}"
-        keys_in_order = sorted({self._seat_lock_key(s) for s in chosen})
-        acquired_keys = []
-        busy_by_key = {}
-        for key in keys_in_order:
-            acquired, holder = self._acquire_lock_key(key, consult_id=consult_id)
-            if holder is not None:
-                busy_by_key[key] = holder
-            elif acquired:
-                acquired_keys.append(key)
+        # FIX-052: KNOWN seats only. An unknown id has no resource to
+        # lock, and locking its raw name built a lock file from caller
+        # text (seats=["../escape"] created one OUTSIDE locks/);
+        # ask_seat already returns the unknown-seat error without a
+        # lock. And through _acquire_lock_keys, so a machinery error
+        # mid-acquisition releases what was taken (see there).
+        # FIX-072: ENABLED known seats only — a disabled seat's ask
+        # touches nothing, so its resource is not locked (nor can a
+        # holder of it turn the disabled seat's unavailable into a
+        # seat_busy).
+        keys_in_order = sorted({self._seat_lock_key(s) for s in chosen
+                                if s in SEATS
+                                and not self._disabled(SEATS[s]["engine"])})
+        acquired_keys, busy_by_key = self._acquire_lock_keys(
+            keys_in_order, consult_id=consult_id)
         answers = {}
+
+        def _emit_partial(seat):
+            # FIX-091: a finished seat is available the moment it
+            # finishes.  The callback serves programmatic drivers; the
+            # progress file (atomic replace, so a reader never sees a
+            # torn record) serves CLI drivers watching a long round.
+            # Neither may break the consult: partial output is a window,
+            # not a load-bearing wall, so failures log and move on.
+            if on_seat is not None:
+                try:
+                    on_seat(seat, answers[seat])
+                except Exception as exc:
+                    log(f"panel_consult: on_seat callback failed for {seat}: {exc}")
+            if progress_file:
+                try:
+                    tmp = f"{progress_file}.tmp{os.getpid()}"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump({"question": prompt, "seats": chosen,
+                                   "answers": answers,
+                                   "complete": len(answers) == len(chosen),
+                                   "elapsed_s": round(time.time() - started, 2)},
+                                  fh, indent=1)
+                    os.replace(tmp, progress_file)
+                except Exception as exc:
+                    log(f"panel_consult: progress file write failed: {exc}")
+
         try:
             for seat in chosen:
-                key = self._seat_lock_key(seat)
-                if key in busy_by_key:
+                # FIX-072: unknown is decided BEFORE busy. An unknown
+                # id that happens to spell a lock key ("gemini-
+                # browser") keyed to itself, so a held browser route
+                # reported it seat_busy — a typo dressed as contention,
+                # retryable-looking forever — instead of the unknown-
+                # seat error ask_seat returns below.
+                key = self._seat_lock_key(seat) if seat in SEATS else None
+                dead = self._dead_seat_result(seat) if seat in SEATS else None
+                if key is not None and key in busy_by_key:
                     answers[seat] = self._seat_busy_result(seat, busy_by_key[key])
+                elif dead is not None:
+                    # FIX-093 fail-fast: named, dated, never a silent
+                    # skip and never another full timeout paid to a seat
+                    # already proven dead twice running.
+                    answers[seat] = dead
+                    log(f"panel_consult: {seat} failing fast (dead-seat breaker open)")
                 else:
                     answers[seat] = self.ask_seat(
                         seat, prompt, model=models.get(seat),
                         timeout_s=timeout_s, consult_id=consult_id)
+                    if seat in SEATS:
+                        self._breaker_note(seat, answers[seat])
+                _emit_partial(seat)
         finally:
             for key in acquired_keys:
                 self._release_lock_key(key)
@@ -1272,16 +2277,86 @@ class Panel:
             # set panel_status record their plain status, unchanged.
             seat: {"answer": res.get("answer"),
                    "status": res.get("panel_status", res.get("status")),
-                   "verdict": None}
+                   "verdict": None,
+                   # Truncation and retry evidence travel INTO the
+                   # record (Dec 17, 2026): dropping them here was how
+                   # a partial could reach the judge looking whole,
+                   # and how a double call could vanish from history.
+                   # Keys only when they carry something, as elsewhere.
+                   **({"truncated": True} if res.get("truncated") else {}),
+                   **({"finish_reason": res["finish_reason"]}
+                      if res.get("finish_reason") else {}),
+                   **({"retry": res["retry"]} if res.get("retry") else {}),
+                   # Padded-label warning travels too (FIX-055): the
+                   # judge must see the suspicion beside the kept text,
+                   # or flagging at the seat would be theatre.
+                   **({"suspicious_padded_label": True,
+                       "warning": res["warning"]}
+                      if res.get("suspicious_padded_label")
+                      and res.get("warning") else {}),
+                   # Delivery honesty travels INTO the record (FIX-084/
+                   # 087/089): a judge or tally reading only rounds[]
+                   # must see eligibility, the delivery flag, and WHY
+                   # a seat is incomplete/unverified -- dropping these
+                   # here would rebuild the lie one layer down.
+                   "consensus_eligible": bool(res.get("consensus_eligible")),
+                   **({k: res[k] for k in ("delivery_verified", "answer_class",
+                                           "failure", "incomplete_reason",
+                                           "unverified_reason", "panel_status",
+                                           "provenance")
+                       if res.get(k) is not None})}
             for seat, res in answers.items()
         }
         log(f"panel_consult: {len(chosen)} seat(s) asked ({', '.join(chosen)}) in {round(time.time() - started, 2)}s")
+        eligible = [s for s in chosen if answers[s].get("consensus_eligible")]
+        # FIX-090 independence labelling: Hydrogen, Neon, and the API
+        # seat are one model family, and Hydrogen/Neon answered
+        # near-identically every round of the Dec 18 review.  "5 seats"
+        # overstates independent opinions, so the record says how many
+        # FAMILIES actually spoke and flags near-identical Gemini
+        # browser answers.  Labelling only: no seat, model, thinking
+        # level, or vote weight is changed here -- defaults and
+        # weighting are Samuel's designations, not this code's.
+        families = {"gemini-hydrogen": "gemini", "gemini-neon": "gemini",
+                    "gemini-api": "gemini", "chatgpt": "chatgpt",
+                    "perplexity": "perplexity"}
+        independence = {
+            "eligible_seats": eligible,
+            "eligible_families": sorted({families[s] for s in eligible
+                                         if s in families}),
+            "note": ("gemini-hydrogen/neon/api are one model family; "
+                     "seat count is not independent-opinion count"),
+        }
+        h = (answers.get("gemini-hydrogen") or {}).get("answer") or ""
+        n = (answers.get("gemini-neon") or {}).get("answer") or ""
+        if len(h) > 200 and len(n) > 200:
+            ratio = difflib.SequenceMatcher(None, h, n).ratio()
+            independence["hydrogen_neon_similarity"] = round(ratio, 3)
+            if ratio >= 0.85:
+                independence["near_identical"] = ["gemini-hydrogen", "gemini-neon"]
+        spoken = [s for s in chosen
+                  if answers[s].get("status") in ("ok", "refused")]
         return {
             "question": prompt,
             "seats": chosen,
             "answers": answers,
+            # rounds[] duplicates answer text ON PURPOSE, for now: it is
+            # the judge-record shape panel_judge consumes unchanged
+            # (FIX-094 minor).  answers is canonical; a deduped schema
+            # needs a judge-side expansion step and a version bump, not
+            # a silent shape change under existing drivers.
             "rounds": [{"round": 0, "answers": round_answers}],
             "elapsed_s": round(time.time() - started, 2),
+            "independence": independence,
+            "drift_alarms": drift_core.consult_alarms(answers),
+            "classifier_hits": [hit for seat in chosen
+                                if (hit := drift_core.classifier_hit(seat, answers[seat]))],
+            # FIX-094 outcome, in the record as well as the exit code:
+            # complete = every seat spoke; partial = a usable record
+            # with seat failures; no_usable_seat = nothing to tally.
+            "outcome": ("complete" if len(spoken) == len(chosen)
+                        else "partial" if eligible or spoken
+                        else "no_usable_seat"),
         }
 
     # -- FIX-009 confirmation ballots (Dec 15, 2026) --------------------
@@ -1313,13 +2388,35 @@ class Panel:
         # subprocess, an already-gone browser) must not stop the
         # remaining engines from closing, or turn shutdown itself
         # into an error the caller has to handle.
-        for engine in self._engines.values():
+        for engine in list(self._engines.values()):
             close = getattr(engine, "close", None)
             if close:
                 try:
                     close()
                 except Exception:
                     pass
+        # FIX-052: close() releases held seat locks too. It never did,
+        # so even a caller that noticed a leaked lock and closed the
+        # Panel could not free the seat — only process death could.
+        # All of them, whatever thread took them: close is shutdown,
+        # not one call unwinding, and a lock whose owner thread is
+        # gone must not outlive the Panel that registered it. (An ask
+        # genuinely still running on another thread while close() is
+        # called was already having its engine closed under it above;
+        # close has always meant "this Panel is done".)
+        # FIX-072: released under the mutex, registry cleared after —
+        # the same order as _release_lock_key, so no thread can see
+        # "no owner" while the file is still flocked and collect a
+        # spurious seat_busy from a Panel that is shutting down.
+        with self._held_locks_mutex:
+            try:
+                for lock, _owner in list(self._held_locks.values()):
+                    try:
+                        lock.release()
+                    except Exception:
+                        pass
+            finally:
+                self._held_locks.clear()
 
 
 # --------------------------------------------------------------------------
@@ -1432,23 +2529,44 @@ TOOLS = [
 ]
 
 
+def _timeout_arg(args, default):
+    """MCP timeout_s, tolerating an explicit JSON null (FIX-062 packet).
+
+    args.get("timeout_s", default) only defaults when the key is ABSENT, so
+    a client sending "timeout_s": null crashed int(None) before any adapter
+    validation ran -- a machinery traceback for a benign omission. None now
+    means "use the designated default" (the default VALUES are unchanged).
+    Booleans, non-numbers, inf/NaN and non-positive values are a named
+    ValueError rather than a silent guess: a caller who sent a real but
+    broken timeout should hear about it, not get a different deadline.
+    """
+    value = args.get("timeout_s", None)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"timeout_s must be a number or null, got {type(value).__name__}")
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        raise ValueError(f"timeout_s must be finite and positive, got {value!r}")
+    return int(value)
+
+
 def _dispatch(panel, name, args):
     if name == "ask_gemini":
-        return panel.ask_gemini(args.get("prompt", ""), model=args.get("model"), timeout_s=int(args.get("timeout_s", 300)))
+        return panel.ask_gemini(args.get("prompt", ""), model=args.get("model"), timeout_s=_timeout_arg(args, 300))
     if name == "ask_chatgpt":
-        return panel.ask_chatgpt(args.get("prompt", ""), new_chat=bool(args.get("new_chat", False)), timeout_s=int(args.get("timeout_s", 300)))
+        return panel.ask_chatgpt(args.get("prompt", ""), new_chat=bool(args.get("new_chat", False)), timeout_s=_timeout_arg(args, 300))
     if name == "ask_perplexity":
-        return panel.ask_perplexity(args.get("prompt", ""), thread=args.get("thread"), advanced=bool(args.get("advanced", False)), timeout_s=int(args.get("timeout_s", 300)))
+        return panel.ask_perplexity(args.get("prompt", ""), thread=args.get("thread"), advanced=bool(args.get("advanced", False)), timeout_s=_timeout_arg(args, 300))
     if name == "panel_status":
         return panel.panel_status()
     if name == "panel_consult":
-        return panel.panel_consult(args.get("prompt", ""), seats=args.get("seats"), models=args.get("models"), timeout_s=int(args.get("timeout_s", 300)))
+        return panel.panel_consult(args.get("prompt", ""), seats=args.get("seats"), models=args.get("models"), timeout_s=_timeout_arg(args, 300))
     if name == "panel_judge":
-        return panel.panel_judge(args.get("question", ""), args.get("rounds") or [], seat=args.get("seat"), binding=args.get("binding"), timeout_s=int(args.get("timeout_s", 300)))
+        return panel.panel_judge(args.get("question", ""), args.get("rounds") or [], seat=args.get("seat"), binding=args.get("binding"), timeout_s=_timeout_arg(args, 300))
     if name == "tokencrunch_compress":
-        return panel.tokencrunch_compress(args.get("text", ""), mode=args.get("mode", "toon"), timeout_s=int(args.get("timeout_s", 120)))
+        return panel.tokencrunch_compress(args.get("text", ""), mode=args.get("mode", "toon"), timeout_s=_timeout_arg(args, 120))
     if name == "tokencrunch_verify":
-        return panel.tokencrunch_verify(args.get("mode", "toon"), args.get("input", ""), args.get("output", ""), timeout_s=int(args.get("timeout_s", 120)))
+        return panel.tokencrunch_verify(args.get("mode", "toon"), args.get("input", ""), args.get("output", ""), timeout_s=_timeout_arg(args, 120))
     raise KeyError(f"unknown tool: {name}")
 
 
@@ -1480,80 +2598,40 @@ def serve(panel):
                 msg = json.loads(raw)
             except ValueError:
                 continue
-            # FIX-035 door check: a frame that parses but is not an
-            # object ([1,2], 42, null, ...) has no method and no id —
-            # nothing dispatchable and nothing addressable — so it is
-            # a parse-class failure and takes this loop's parse-failure
-            # path: silent on the wire, one line in the panel log.
-            # Without it, msg.get("method") below raised
-            # AttributeError out of the loop and killed the MCP server
-            # process (all eight tools, every in-flight call) on one
-            # wrong-shaped line. The log line uses the combined pass's
-            # unified bad-frame format; the RAW line is sliced before
-            # escaping (ascii()), never str()/repr() of the parsed
-            # value, so a huge frame cannot materialize a full repr
-            # and control characters cannot forge log lines. log()
-            # never writes stdout, so logging cannot corrupt the
-            # protocol this loop exists to serve.
-            if not isinstance(msg, dict):
-                log(f"MCP serve: dropped non-object frame "
-                    f"(type={type(msg).__name__}, "
-                    f"bytes={len(raw.encode('utf-8', 'replace'))}, "
-                    f"preview={ascii(raw[:160])})")
-                continue
-            method = msg.get("method")
-            mid = msg.get("id")
-            # A non-string method on an addressable frame is an
-            # Invalid Request (-32600), answered — not dropped: the
-            # frame carries an id a client is waiting on, and silently
-            # dropping an addressable frame would strand that client
-            # for its full timeout. (The shape is also a latent
-            # TypeError: method dispatch must never be asked to hash
-            # or compare an unhashable method value.) A non-string
-            # method WITHOUT an id is a notification-shaped frame —
-            # nothing is waiting — so it takes the log-and-drop path.
-            # A MISSING method (None) is neither: it keeps its
-            # long-standing fall-through to the -32601 branch below.
-            if method is not None and not isinstance(method, str):
-                if mid is not None:
-                    send({"jsonrpc": "2.0", "id": mid, "error": {
+            # Shared frame validator (operator/rpc_frames.py; FIX-035
+            # rules, one copy): non-object frames drop with a log line
+            # (nothing addressable), a bad method/params on an
+            # ADDRESSABLE frame is answered (-32600/-32602 -- a client
+            # is waiting, and silence would strand it for its full
+            # timeout), notifications with bad shape drop.  The RAW
+            # line is sliced before escaping (ascii()), never repr() of
+            # the parsed value, so a huge frame cannot materialize a
+            # full repr and control characters cannot forge log lines.
+            frame = validate_frame(msg, kind="jsonrpc")
+            if not frame["ok"]:
+                if frame["reason"] == "bad_method" and frame["recoverable_id"]:
+                    send({"jsonrpc": "2.0", "id": frame["id"], "error": {
                         "code": -32600,
                         "message": "Invalid Request: method must be a string"}})
-                else:
-                    log(f"MCP serve: dropped frame with non-string method "
-                        f"(type={type(method).__name__}, "
-                        f"bytes={len(raw.encode('utf-8', 'replace'))}, "
-                        f"preview={ascii(raw[:160])})")
-                continue
-            # The params rule (FIX-035, as corrected by the Neon High
-            # review): ONE check before branch dispatch, so every
-            # branch inherits it. Absent/null params are valid (a
-            # method that takes no required params) and become {}.
-            # A present, non-dict params is -32602 ("params must be
-            # an object") on an addressable frame — answered, never
-            # silently dropped, for the same stranding reason as the
-            # method guard. The earlier design COERCED such params to
-            # {} — that silently let a garbage initialize SUCCEED with
-            # defaults and made tools/call fail with a misleading
-            # "missing tool name"; coercion is overturned, do not
-            # reintroduce it. Before this check, a truthy non-dict
-            # params ([1,2], "x", 42) raised AttributeError at the
-            # branches' params.get and killed the loop — the guard
-            # existed one level down (inside run()) but started too
-            # late; this check is where it belongs.
-            params = msg.get("params")
-            if params is not None and not isinstance(params, dict):
-                if mid is not None:
-                    send({"jsonrpc": "2.0", "id": mid, "error": {
+                elif frame["reason"] == "bad_params" and frame["recoverable_id"]:
+                    send({"jsonrpc": "2.0", "id": frame["id"], "error": {
                         "code": -32602, "message": "params must be an object"}})
                 else:
-                    log(f"MCP serve: dropped notification with non-object params "
-                        f"(type={type(params).__name__}, "
+                    # Settled log phrases (FIX-035 tests/drivers grep
+                    # them); the validator's reason names stay internal.
+                    phrase = {"non_object": "non-object frame",
+                              "bad_params": "notification with non-object params",
+                              "bad_method": "frame with non-string method",
+                              "bad_id": "frame with bad id"}.get(
+                                  frame["reason"], frame["reason"] + " frame")
+                    log(f"MCP serve: dropped {phrase} "
+                        f"(type={frame.get('type')}, "
                         f"bytes={len(raw.encode('utf-8', 'replace'))}, "
                         f"preview={ascii(raw[:160])})")
                 continue
-            if params is None:
-                params = {}
+            method = frame["method"]
+            mid = frame["id"]
+            params = frame["params"]
             if method == "initialize":
                 send({"jsonrpc": "2.0", "id": mid, "result": {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
@@ -1672,6 +2750,7 @@ def main(argv=None):
     consult_p.add_argument("--model", action="append", dest="models", default=None, metavar="SEAT=MODEL", help="per-run model override for one seat, e.g. --model gemini-neon=neon-high (repeatable); the seat's default is unchanged")
     consult_p.add_argument("--timeout", type=int, default=300)
     consult_p.add_argument("--json", action="store_true")
+    consult_p.add_argument("--progress-file", default=None, metavar="PATH", help="write the consult record to PATH after EACH seat finishes (atomic), so a long round can be watched and finished seats used before the slowest one returns")
     compress_p = sub.add_parser("compress", help="TokenCrunch: losslessly restructure one JSON file (or stdin) and print the compressed text; the verdict record goes to stderr, or to stdout with --json")
     compress_p.add_argument("file", nargs="?", default="-", help="input file, or - / omitted for stdin")
     compress_p.add_argument("--mode", choices=("toon", "headroom", "pipeline"), default="toon")
@@ -1688,7 +2767,15 @@ def main(argv=None):
     if not args.cmd:
         parser.print_help()
         return 2
-    panel = Panel()
+    try:
+        panel = Panel()
+    except ConfigError as exc:
+        # FIX-047: a broken config is a usage error (2), reported in
+        # one plain line — not a traceback, and never a quiet run on
+        # defaults that might re-enable a disabled seat. No seat was
+        # asked; fix the file the message names and re-run.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     try:
         if args.cmd == "consult":
             # --model takes SEAT=MODEL pairs; a pair without '=' is a
@@ -1701,20 +2788,37 @@ def main(argv=None):
                     print(f"error: --model expects SEAT=MODEL, got {pair!r}", file=sys.stderr)
                     return 2
                 models[seat] = model
+            def _seat_done(seat, ans):
+                # FIX-091: progress on stderr as each seat lands, so a
+                # long silent round never looks like a stall and a dead
+                # seat is visible when it happens, not at round end.
+                # stderr only: stdout stays the record, parseable.
+                print(f"[consult] {seat} -> {ans.get('status')} "
+                      f"({ans.get('elapsed_s')}s)", file=sys.stderr, flush=True)
+
             res = panel.panel_consult(
-                args.prompt, seats=args.seats, models=models, timeout_s=args.timeout
+                args.prompt, seats=args.seats, models=models, timeout_s=args.timeout,
+                on_seat=_seat_done, progress_file=args.progress_file
             )
             if args.json:
                 print(json.dumps(res, indent=1))
             else:
                 _print_consult(res)
-            # Exit-code convention, matching the ask verbs: 0 only
-            # when every seat actually spoke (ok or the model's own
-            # refusal) — a script can tell "the panel answered" from
-            # "a seat is missing" without parsing the output.
-            return 0 if all(
-                res["answers"][seat]["status"] in ("ok", "refused") for seat in res["seats"]
-            ) else 1
+            # Exit semantics (FIX-094, Dec 18, 2026): the old code
+            # exited 1 when ANY seat errored, although the JSON record
+            # was complete and usable -- a caller treating 1 as "no
+            # record" discarded good rounds, and partial success was
+            # indistinguishable from total failure.  Now, documented
+            # and mirrored in res["outcome"]:
+            #   0  complete: every seat spoke (ok or its own refusal)
+            #   3  partial: a complete, usable record WITH seat
+            #      failures/unverified/incomplete seats
+            #   1  no usable seat at all (machinery/total failure)
+            #   2  usage/config error, no seat asked (unchanged)
+            # Callers checking nonzero keep working; callers that
+            # checked ==1 for "a seat is missing" should check 3 --
+            # that is the distinction this fix exists to make.
+            return {"complete": 0, "partial": 3}.get(res.get("outcome"), 1)
         if args.cmd == "judge":
             # The record is a file the operator assembled (the join
             # point of votes and answers); the judge sees it only

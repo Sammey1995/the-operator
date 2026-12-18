@@ -102,8 +102,106 @@ _STATE_JS = """
         .some(e => e.getClientRects().length && (e.textContent || '').trim() === label);
     const nav = document.querySelector('nav');
     const navText = nav ? (nav.innerText || '') : '';
+    // FIX-055 remainder (Dec 17, 2026): the consent_wall PRODUCER.
+    // The classifier always had the subtype; nothing ever set it, so a
+    // consent wall could only be misfiled. Structural on purpose, not
+    // a body-text keyword scan (a thread ABOUT cookie consent carries
+    // those words): a VISIBLE dialog/banner/consent-named element,
+    // bounded text naming cookies/consent/privacy choices, AND a
+    // visible accept/reject/manage control inside it. Any leg missing
+    // is not a wall -- and the classifier still yields to a long
+    // chrome-bearing finished answer, so a banner beside a real
+    // answer cannot discard it.
+    //
+    // HYBRID extension, part 1 (panel consult Dec 17, 2026; Samuel's
+    // pick Dec 18, 2026): OPEN shadow roots. querySelectorAll does not
+    // pierce shadow boundaries, so a wall rendered by a web component
+    // was a pure traversal blind spot -- the validated predicates
+    // never got to run there. This expands only WHERE detection may
+    // look, never WHAT qualifies: consentCandidate below is the exact
+    // pre-hybrid predicate, shared by the light DOM and every shadow
+    // root, so the false-positive surface stays the one the staged
+    // negatives (thread about cookies, hidden banner, unrelated
+    // Accept dialog, overlong text) already proved. CLOSED roots,
+    // iframes, and non-English walls are deliberately NOT here: no
+    // live fixture exists, and closed roots would need attachShadow
+    // monkey-patching (fragility and bot-detection surface a guess
+    // does not justify).
+    //
+    // The walk is bounded three ways, and the node budget is GLOBAL
+    // across the whole traversal, not per subtree (round-2 tightening:
+    // per-root caps multiply -- a wide web-component tree with many
+    // roots would each spend its own cap). Depth caps nesting, the
+    // global visited budget caps width, and the time budget caps a
+    // pathological page where layout reads are slow; hitting any cap
+    // stops the walk and SAYS so in the diagnostic, because a silently
+    // truncated scan claiming "no wall" would be a lie by omission.
+    // Light DOM is checked first and a light hit skips the walk: the
+    // common cases pay nothing for the extension.
+    //
+    // Instrumentation (part 3): consentDiagnostic carries where a hit
+    // came from and WHY candidates were rejected, counted by leg. If a
+    // live wall is ever missed, the record shows which leg refused it
+    // instead of a bare false -- the difference between tuning on
+    // evidence and tuning on guesses.
+    const CONSENT_SELECTOR =
+        '[role="dialog"], [aria-modal="true"], [role="alertdialog"], ' +
+        '[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]';
+    const consentDiag = {found: false, source: null, candidates: 0,
+        rejections: {hidden: 0, text_bound: 0, terms: 0, control: 0},
+        shadowRoots: 0, visited: 0, budgetExhausted: false};
+    const consentCandidate = (e) => {
+        consentDiag.candidates++;
+        if (!e.getClientRects().length) { consentDiag.rejections.hidden++; return false; }
+        const text = (e.innerText || '').trim();
+        if (!text || text.length > 2000) { consentDiag.rejections.text_bound++; return false; }
+        if (!/cookies?|consent|privacy (choices|preferences)|we value your privacy/i.test(text)) {
+            consentDiag.rejections.terms++; return false;
+        }
+        const ok = [...e.querySelectorAll('button, a, [role="button"]')]
+          .some(b => b.getClientRects().length &&
+            /^(accept|agree|allow|reject|decline|manage|customi[sz]e|settings|ok|got it|i understand)/i
+              .test(((b.innerText || b.textContent || '')).trim()));
+        if (!ok) consentDiag.rejections.control++;
+        return ok;
+    };
+    let consentWall = [...document.querySelectorAll(CONSENT_SELECTOR)]
+        .some(consentCandidate);
+    if (consentWall) {
+        consentDiag.found = true; consentDiag.source = 'light';
+    } else {
+        const deadline = Date.now() + 250;
+        // Queue of [root, depth]; depth is shadow nesting, so the
+        // document's own hosts are depth 1 when their roots enqueue.
+        const queue = [[document, 0]];
+        while (queue.length && !consentWall) {
+            const [root, depth] = queue.shift();
+            if (depth > 0) {
+                consentDiag.shadowRoots++;
+                if ([...root.querySelectorAll(CONSENT_SELECTOR)].some(consentCandidate)) {
+                    consentWall = true;
+                    consentDiag.found = true; consentDiag.source = 'shadow';
+                    break;
+                }
+            }
+            if (depth >= 5) continue;
+            for (const el of root.querySelectorAll('*')) {
+                // The global budget is checked per element, before the
+                // shadowRoot read, so no subtree can spend past it.
+                if (consentDiag.visited >= 2000 || Date.now() > deadline) {
+                    consentDiag.budgetExhausted = true; queue.length = 0; break;
+                }
+                consentDiag.visited++;
+                // Open roots only: a closed root exposes shadowRoot as
+                // null by design, and we do not go around that.
+                if (el.shadowRoot) queue.push([el.shadowRoot, depth + 1]);
+            }
+        }
+    }
     return {
         challenge: /just a moment|verify you are human|checking your browser/i.test(haystack),
+        consentWall: consentWall,
+        consentDiagnostic: consentDiag,
         loginVisible: visibleWithText('Log in'),
         signupVisible: visibleWithText('Sign up'),
         accountVisible: !!document.querySelector('img[alt*="avatar" i], [data-testid*="avatar" i]'),
@@ -113,6 +211,127 @@ _STATE_JS = """
         workspaceNav: bodyText.includes('Teammates'),
         url: location.href
     };
+"""
+
+# HYBRID consent detection, part 2 (panel consult Dec 17, 2026;
+# Samuel's pick Dec 18, 2026): HOOKLESS banners -- plain overlays with
+# no dialog/cookie/consent id, class, or role hooks (the staged
+# otFlat-style miss). This is a heuristic classification problem, not
+# a traversal bug, so it gets the opposite treatment from shadow
+# roots: it NEVER hard-blocks and it NEVER runs on the hot path. The
+# Python caller (_hookless_consent_diagnostic) invokes it only after
+# an ask already failed, came back empty/stub/short, or was flagged
+# suspicious, so by construction it cannot suppress a complete
+# answer -- the worst a false positive can do is annotate a failure
+# that already happened. What it buys is diagnosis and evidence: a
+# flag_suspicious plus a bounded DOM summary, so if a real hookless
+# wall ever interferes we capture its actual shape, which is the only
+# honest basis for ever doing more (hard-block is revisited only
+# after a real live wall is captured).
+#
+# The conjunction is strict and every leg is load-bearing (round-2
+# tightenings included): hookless by construction (hooked elements
+# belong to the primary detector, whose predicates this must not
+# second-guess), OUTSIDE the transcript (<main> content is answers,
+# and answers discuss cookies), a visible overlay (fixed/sticky, or
+# absolute at high z), a footprint floor (tiny floating privacy pills
+# are benign furniture, not walls), bounded text with 2+ distinct
+# consent terms INSIDE the overlay itself (footer links elsewhere on
+# the page must not corroborate), and a consent control PAIR -- an
+# affirmative AND a reject/manage, counting button, a[href], and
+# [role=button] because real banners routinely render "Manage
+# options" as a link. A lone Accept is never enough.
+#
+# Consent is never clicked: this script only reads. The summary is
+# bounded and carries no hrefs (links can hold tokens) and only a
+# short text sample -- enough to recognise the banner shape, not a
+# page scrape. Rejection reasons are counted per leg (part 3,
+# instrumentation), and the scan shares the shadow walk's discipline:
+# global visited budget plus a time budget, exhaustion stated.
+_HOOKLESS_CONSENT_JS = """
+    /* mx-hookless-consent */
+    const diag = {possible: false, flag: null, summary: null, visited: 0,
+        budgetExhausted: false,
+        rejections: {hooked: 0, transcript: 0, hidden: 0, not_overlay: 0,
+                     footprint: 0, text_bound: 0, terms: 0, controls: 0}};
+    const main = document.querySelector('main');
+    const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+    const TERMS = [['cookie', /cookies?/i], ['consent', /consent/i],
+                   ['privacy', /privacy/i], ['preferences', /preferences/i],
+                   ['partners', /partners/i]];
+    const AFFIRM = /^(accept|agree|allow|ok|got it|i understand)\\b/i;
+    const REJECT = /^(reject|decline|manage|customi[sz]e|settings|preferences|choices|privacy choices)\\b/i;
+    const deadline = Date.now() + 250;
+    let best = null;
+    for (const e of document.querySelectorAll('div, section, aside, footer, header')) {
+        if (diag.visited >= 2000 || Date.now() > deadline) {
+            diag.budgetExhausted = true; break;
+        }
+        diag.visited++;
+        // Hooked elements are the primary detector's jurisdiction.
+        const hooks = ((e.id || '') + ' ' + (e.className || '')).toLowerCase();
+        if (/cookie|consent/.test(hooks)
+                || ['dialog', 'alertdialog'].includes(e.getAttribute('role'))
+                || e.getAttribute('aria-modal') === 'true') {
+            diag.rejections.hooked++; continue;
+        }
+        // Outside the transcript, both ways: an ancestor OF main is
+        // the page shell, a descendant is answer content.
+        if (main && (main.contains(e) || e.contains(main))) {
+            diag.rejections.transcript++; continue;
+        }
+        const rect = e.getBoundingClientRect();
+        if (!e.getClientRects().length || rect.width <= 0 || rect.height <= 0) {
+            diag.rejections.hidden++; continue;
+        }
+        const style = window.getComputedStyle(e);
+        if (style.visibility === 'hidden' || style.display === 'none') {
+            diag.rejections.hidden++; continue;
+        }
+        const z = parseInt(style.zIndex, 10);
+        const overlay = style.position === 'fixed' || style.position === 'sticky'
+            || (style.position === 'absolute' && Number.isFinite(z) && z >= 100);
+        if (!overlay) { diag.rejections.not_overlay++; continue; }
+        // Footprint floor: a wall obstructs; a pill does not.
+        if (rect.width < 200 || rect.height < 50 || rect.width * rect.height < 15000
+                || !(rect.width >= 0.25 * vw || rect.height >= 0.15 * vh)) {
+            diag.rejections.footprint++; continue;
+        }
+        const text = (e.innerText || '').trim();
+        if (!text || text.length > 2000) { diag.rejections.text_bound++; continue; }
+        const terms = TERMS.filter(([, re]) => re.test(text)).map(([name]) => name);
+        if (terms.length < 2) { diag.rejections.terms++; continue; }
+        const controls = [...e.querySelectorAll('button, a[href], [role="button"]')]
+            .filter(b => b.getClientRects().length)
+            .map(b => ({el: b, label: ((b.innerText || b.textContent || '')).trim()}));
+        const affirm = controls.find(c => AFFIRM.test(c.label));
+        // The pair must be two distinct controls: one button whose
+        // label somehow matched both families is not a choice.
+        const reject = controls.find(c => c.el !== (affirm && affirm.el) && REJECT.test(c.label));
+        if (!affirm || !reject) { diag.rejections.controls++; continue; }
+        // Keep the SMALLEST qualifying overlay: wrappers qualify too,
+        // and the innermost shape is the banner itself.
+        if (!best || rect.width * rect.height < best.area) {
+            best = {area: rect.width * rect.height, summary: {
+                tag: e.tagName.toLowerCase(),
+                id: (e.id || '').slice(0, 80),
+                class: String(e.className || '').slice(0, 80),
+                position: style.position,
+                zIndex: style.zIndex,
+                rect: {x: Math.round(rect.x), y: Math.round(rect.y),
+                       width: Math.round(rect.width), height: Math.round(rect.height)},
+                terms: terms,
+                controls: [affirm.label.slice(0, 40), reject.label.slice(0, 40)],
+                textLength: text.length,
+                textSample: text.replace(/\\s+/g, ' ').slice(0, 160)}};
+        }
+    }
+    if (best) {
+        diag.possible = true;
+        diag.flag = 'possible_hookless_consent_wall';
+        diag.summary = best.summary;
+    }
+    return diag;
 """
 
 # One extraction read for the ask loop. The answer is the LAST .prose
@@ -467,13 +686,29 @@ class PerplexityMarionetteSession:
                 routing="in-process PerplexityMarionetteSession._ensure_session",
             )
             if self._session_factory is not None:
-                self._session = self._session_factory()
+                candidate = self._session_factory()
             else:
-                self._session = MarionetteSession(
+                candidate = MarionetteSession(
                     host=self.host, port=self.port, log=self.log,
                     timeout_s=self.command_timeout_s,
                 )
-            self._session.open()
+            # FIX-058 (Dec 17, 2026): cache ONLY after open() succeeds.
+            # Assigning self._session first meant a failed open (Firefox
+            # down, "maximum active sessions", hello garbage) was cached
+            # for the process lifetime: every later call reused the
+            # unopened object and failed session-less even after Firefox
+            # recovered, and no except clause downstream covered every
+            # failure type. A failed candidate is closed best-effort and
+            # forgotten, so the next call retries from scratch.
+            try:
+                candidate.open()
+            except BaseException:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+                raise
+            self._session = candidate
         return self._session
 
     def close(self):
@@ -559,10 +794,17 @@ class PerplexityMarionetteSession:
         session.press_enter(ASK_BOX_SELECTORS)
 
     def _page_state(self, session):
+        # Explicit transport sentinel, never {} (Dec 18 panel): an
+        # empty dict reads as "page measured, nothing present" and
+        # every .get() downstream quietly becomes a False fact.
+        # The sentinel keeps .get() callers working while making
+        # "could not read" a named, alarmable state.
         try:
-            return session.evaluate(_STATE_JS) or {}
-        except MarionetteError:
-            return {}
+            state = session.evaluate(_STATE_JS)
+            return state if isinstance(state, dict) and state else {
+                "transport_error": True, "error": "empty page state"}
+        except MarionetteError as exc:
+            return {"transport_error": True, "error": str(exc)[:200]}
 
     def _wait_for_ask_box(self, session, timeout_s):
         """Poll for any ask-box candidate until the deadline. Returns
@@ -578,6 +820,35 @@ class PerplexityMarionetteSession:
                 return False
             session.wait(500)
 
+    def _hookless_consent_diagnostic(self, session, trigger):
+        """Run the hookless consent heuristic AFTER a failure, or not
+        at all (hybrid part 2; see _HOOKLESS_CONSENT_JS).
+
+        The gate is the caller's and it is the whole safety argument:
+        this is invoked only when an ask already failed, came back
+        empty/stub/short, or was flagged suspicious -- never to judge
+        a complete answer, and its result never blocks, invalidates,
+        or clicks anything. It returns the bounded diagnostic dict
+        (flag + DOM summary + rejection reasons) or None when the
+        read itself could not run: a diagnostic that fails must never
+        mask or replace the failure it was diagnosing, so every
+        exception here is swallowed into None. `trigger` names which
+        failure opened the gate, because a flag in a record months
+        later is only interpretable with its reason attached."""
+        try:
+            diag = session.evaluate(_HOOKLESS_CONSENT_JS)
+        except Exception:
+            return None
+        if not isinstance(diag, dict):
+            return None
+        diag = dict(diag)
+        diag["trigger"] = trigger
+        if diag.get("possible"):
+            self.log("perplexity-marionette: possible hookless consent wall "
+                     f"after {trigger} (flag_suspicious only, nothing "
+                     f"blocked or clicked): {diag.get('summary')}")
+        return diag
+
     def _raise_for_wall(self, session, what):
         """Decide WHY there is no ask box and raise the honest signal:
         a challenge is a challenge, a login wall is needs-signin, and
@@ -588,6 +859,13 @@ class PerplexityMarionetteSession:
             raise PerplexityMarionetteChallenge(
                 "Perplexity served a bot challenge (Cloudflare) to the Firefox route; "
                 "the ask box never appeared")
+        if state.get("consentWall"):
+            # Named, not clicked: accepting consent on the owner's
+            # behalf is not this route's decision, and a plain
+            # structure-changed error would send debugging the wrong way.
+            raise MarionetteError(
+                "Perplexity is showing a consent wall to the Firefox route; "
+                "the ask box never appeared (consent is the owner's manual step)")
         text = session.text()
         if (state.get("loginVisible") or "log in to continue" in text.lower()
                 or "sign up to continue" in text.lower()) and self._auth_state(state) is not True:
@@ -595,8 +873,16 @@ class PerplexityMarionetteSession:
                 f"no {what} on Perplexity and a login wall is showing — "
                 "the Firefox profile this route drives has no signed-in Perplexity session "
                 "(sign-in is the owner's manual step)")
+        # The ask already failed and no named wall explains it: the
+        # one place a hookless banner would otherwise be misfiled as
+        # selector rot. Suspicious-only annotation on the same error
+        # -- the outcome does not change, the diagnosis gets honest.
+        diag = self._hookless_consent_diagnostic(session, "no_ask_box")
+        hint = ("; a possible hookless consent wall is showing "
+                "(flag_suspicious, consent is the owner's manual step)"
+                if diag and diag.get("possible") else "")
         raise MarionetteError(
-            f"Perplexity {what} not found (the page structure may have changed)")
+            f"Perplexity {what} not found (the page structure may have changed){hint}")
 
     @staticmethod
     def _auth_state(state):
@@ -726,10 +1012,44 @@ class PerplexityMarionetteSession:
             # sources presence (or absence) trigger anything.
             "sources_present": bool(data.get("sources")),
             "challenge": bool(state.get("challenge")),
+            # The producer the classifier always waited for (above).
+            "consent_wall": bool(state.get("consentWall")),
         }
-        self.last_turn_context = {"signed_in": auth, "page_signals": signals}
+        self.last_turn_context = {"signed_in": auth, "page_signals": signals,
+                                  **({"transport_error": True}
+                                     if state.get("transport_error") else {})}
+        # Hybrid part 3 (instrumentation): where the primary detector
+        # looked and why candidates were rejected rides in the turn
+        # context, so a missed live wall is diagnosable from the
+        # record instead of a bare consent_wall=False.
+        if isinstance(state.get("consentDiagnostic"), dict):
+            self.last_turn_context["consent_diagnostic"] = state["consentDiagnostic"]
         verdict = detect_access_block(answer, prompt=prompt, signed_in=auth,
                                       page_signals=signals)
+        # Hybrid part 2 gate: the hookless heuristic runs ONLY when
+        # this ask already failed or is in doubt -- a classifier
+        # verdict (hard or suspected), or an answer too short to be
+        # a credible complete one (<200 chars, the panel's stub/short
+        # bound). A complete answer is never judged by it, which is
+        # what makes a false positive harmless by construction. A
+        # primary consent hit skips it: the wall is already named,
+        # and a second heuristic opinion would only muddy the record.
+        # The result annotates; it never changes the verdict below.
+        trigger = None
+        if verdict is not None:
+            trigger = f"classifier_{verdict['kind']}"
+        elif len((answer or "").strip()) < 200:
+            trigger = "short_answer"
+        if trigger and not signals["consent_wall"]:
+            diag = self._hookless_consent_diagnostic(session, trigger)
+            if diag is not None:
+                self.last_turn_context["hookless_consent"] = diag
+                if verdict is not None and diag.get("possible"):
+                    # Hard/suspected verdicts carry the evidence with
+                    # them (the exception or the flagged record), not
+                    # just in a log line nobody may read.
+                    verdict.setdefault("evidence", {})[
+                        "possible_hookless_consent_wall"] = diag.get("summary")
         if verdict is None:
             self._note_genuine_answer()
             return
@@ -748,8 +1068,10 @@ class PerplexityMarionetteSession:
         status(). Transport failure raises MarionetteUnavailable — the
         engine maps it to 'unavailable', which is the truthful answer
         when the Firefox route is not even running."""
-        session = self._ensure_session()
         try:
+            # Inside the try (FIX-058): an open failure must take the
+            # same drop-and-raise path as a mid-probe transport death.
+            session = self._ensure_session()
             session.goto(HOME_URL)
             found = self._wait_for_ask_box(session, timeout_s=self.probe_wait_s)
             if not found:
@@ -802,14 +1124,18 @@ class PerplexityMarionetteSession:
         thread_url is the /search/ URL the answer lives at, when the
         page reports one — the handle a follow-up call passes back as
         `thread`, exactly like the MCP route's Thread: line."""
-        session = self._ensure_session()
         try:
+            session = self._ensure_session()
             return self._ask_live(session, prompt, thread=thread, timeout_s=timeout_s)
         except MarionetteUnavailable:
             self._drop_session()
             raise
 
     def _ask_live(self, session, prompt, thread, timeout_s):
+        # FIX-086: navigation, composer wait, delivery, and the answer
+        # poll all spend from this one deadline (the poll used to get
+        # a fresh timeout_s after submission).
+        ask_deadline = time.time() + float(timeout_s)
         if thread:
             session.goto(thread)
             if not self._wait_for_ask_box(session, timeout_s=self.box_wait_s):
@@ -849,7 +1175,7 @@ class PerplexityMarionetteSession:
         # once, so a lost submit can never double-submit.
         self._enter_prompt(session, prompt)
         self._submit_prompt(session)
-        deadline = time.time() + timeout_s
+        deadline = ask_deadline
         submit_fallback_tried = False
         question_verified = False
         polls = 0
@@ -1000,4 +1326,9 @@ class PerplexityMarionetteSession:
             state_word = "still generating"
         else:
             state_word = "no finished answer text"
+        # A timed-out ask is a failed ask, so the hookless gate is
+        # open here too -- annotation only, same error either way.
+        diag = self._hookless_consent_diagnostic(session, "timeout")
+        if diag and diag.get("possible"):
+            state_word += "; possible hookless consent wall (flag_suspicious)"
         raise MarionetteError(f"Perplexity answer did not finish within {timeout_s}s ({state_word})")
