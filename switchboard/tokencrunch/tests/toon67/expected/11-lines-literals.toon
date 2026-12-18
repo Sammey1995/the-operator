@@ -1,1 +1,5 @@
-lines: ["true","False","NULL","null"]
+lines[4]:
+  - "true"
+  - "False"
+  - "NULL"
+  - "null"

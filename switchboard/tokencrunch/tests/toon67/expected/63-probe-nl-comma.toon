@@ -1,1 +1,2 @@
-lines: ["a,b\nc"]
+lines[1]:
+  - "a,b\nc"

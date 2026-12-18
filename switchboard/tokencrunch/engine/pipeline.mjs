@@ -20,6 +20,7 @@
 
 import {
   parseJsonLossless, strictEqual, jsonNormalizedEqual, pyJsonDumps, JNum,
+  pyFloatStr,
 } from './pyvalue.mjs';
 import { encode as toonEncode, decode as toonDecode } from './toon.mjs';
 import { countTokens, encodeTokens } from './counter.mjs';
@@ -76,6 +77,146 @@ export function hasCcrMarker(text, reference = null) {
   return false;
 }
 
+// --- FIX-054/059/066 helpers (Dec 17, 2026; mirror app_engine.py) ----
+// Posture is the reference's: fail-closed, nothing repaired or guessed.
+// This port takes TEXT in memory, so BOM-marked UTF-16/32 byte
+// detection has no analogue here (the caller already decoded); a
+// leading U+FEFF is the UTF-8-BOM case and is handled at admission.
+
+class NonFiniteJSON extends Error {}
+
+// Strict input parse: rejectConstants refuses bare NaN/Infinity (not
+// JSON, however routinely Python json.dump emits them), and the walk
+// catches overflow literals (1e999 -> Infinity) the grammar admits.
+// Iterative, like the reference depth walk, so hostile nesting cannot
+// blow the stack in the check itself.
+function hasNonFinite(data) {
+  const stack = [data];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node instanceof JNum && !node.isInt && !Number.isFinite(node.val)) return true;
+    if (node instanceof Map) stack.push(...node.values());
+    else if (Array.isArray(node)) stack.push(...node);
+  }
+  return false;
+}
+
+function parseStrict(text) {
+  let parsed;
+  try {
+    parsed = parseJsonLossless(text, { rejectConstants: true });
+  } catch (exc) {
+    if (/non-JSON constant/.test(exc.message)) throw new NonFiniteJSON(exc.message);
+    throw exc;
+  }
+  if (hasNonFinite(parsed.value)) {
+    throw new NonFiniteJSON('JSON number overflows to infinity');
+  }
+  return parsed;
+}
+
+// Conservative NDJSON, exactly the reference rules: >=2 lines, every
+// line valid strict JSON, no blank lines (one final terminator is not
+// a blank), CRLF ok, CR-only/comments/trailing commas declined.
+// Documents+order are what the strict gate then proves; line
+// boundaries as such are not preserved and the stage log says so.
+// Blank-line semantics stay Samuel's pick, flagged, never guessed.
+// Exported for verify.mjs (packet integration, Dec 17, 2026): the
+// verifier must admit exactly the JSONL the pipeline admits -- a
+// second, drifting copy of these rules would either reject genuine
+// outputs or bless inputs the pipeline declined.
+export function parseJsonl(text) {
+  if (!text.includes('\n')) return [null, null, 0];
+  const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  const cleaned = lines.map((ln) => (ln.endsWith('\r') ? ln.slice(0, -1) : ln));
+  if (cleaned.length < 2 || cleaned.some((ln) => ln.includes('\r'))) return [null, null, 0];
+  const documents = [];
+  let blanks = 0, bad = 0, nonfinite = null, depth = 0;
+  for (const ln of cleaned) {
+    if (ln.trim() === '') { blanks++; continue; }
+    try {
+      const p = parseStrict(ln);
+      documents.push(p.value);
+      depth = Math.max(depth, p.depth + 1); // +1 for the list itself
+    } catch (exc) {
+      if (exc instanceof NonFiniteJSON) nonfinite = exc; else bad++;
+    }
+  }
+  // Prose containing a NaN line must not be mislabeled non-finite JSON.
+  if (nonfinite && bad === 0 && blanks === 0 && documents.length) throw nonfinite;
+  if (bad === 0 && !nonfinite && documents.length >= 2) {
+    if (blanks) return [null, `${blanks} blank line(s) — blank-line semantics are Samuel's pick, not guessed`, 0];
+    return [documents, null, depth];
+  }
+  if (documents.length >= 2 && bad) {
+    return [null, `${bad} of ${cleaned.length} lines are not JSON — no partial repair`, 0];
+  }
+  return [null, null, 0];
+}
+
+// FIX-059 phantom check (mutated/tampered excess; a deterministic
+// encoder re-emitting its own phantom is a tautology here — the
+// complete fix is decoder unconsumed-input rejection, flagged):
+// decode-equality cannot see excess content
+// the decoder ignores (phantom row/cell/garbage line, all proven to
+// pass the old gate). Canonical re-encode must be byte-identical.
+// Fail-closed on a re-encode that throws. verify.mjs deliberately
+// does NOT get this: it judges claimed outputs decode-side, and
+// canonical equality would reject valid non-canonical TOON — flagged
+// in the packet notes for Samuel rather than decided here.
+export function toonIsCanonical(encoded, decoded) { // exported for regression tests
+  try { return toonEncode(decoded) === encoded; } catch { return false; }
+}
+
+// FIX-066 minified candidate, OPT-IN ONLY (job.allow_minified_json):
+// margin, TOON-mode rescue, and .json naming are Samuel's unconfirmed
+// calls, so default behaviour is unchanged. 5% is the evidence's
+// suggested starting point, not a confirmed default. The emitter is
+// Python json.dumps(ensure_ascii=False, separators=(",",":")):
+// pyJsonDumps cannot serve (ASCII escapes + spaces), floats render
+// via pyFloatStr (json uses repr, so -0.0 survives), keys keep Map
+// insertion order, and a lone surrogate declines — Python declines
+// it too, at the UTF-8 encode.
+const MINIFIED_MARGIN_PERCENT = 5;
+
+function compactJson(value) {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (value instanceof JNum) {
+    if (value.isInt) return value.big.toString();
+    if (!Number.isFinite(value.val)) throw new Error('non-finite');
+    return pyFloatStr(value.val);
+  }
+  if (typeof value === 'string') {
+    if (hasLoneSurrogate(value)) throw new Error('lone surrogate');
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return '[' + value.map(compactJson).join(',') + ']';
+  if (value instanceof Map) {
+    return '{' + [...value].map(([k, v]) => compactJson(k) + ':' + compactJson(v)).join(',') + '}';
+  }
+  throw new TypeError('compactJson: unsupported value');
+}
+
+function minifiedCandidate(data, reference) {
+  let mini;
+  try { mini = compactJson(data); } catch { return null; }
+  if (hasCcrMarker(mini, reference)) return null;
+  try {
+    return strictEqual(parseStrict(mini).value, data) ? mini : null;
+  } catch { return null; }
+}
+
+// Measured tokens arbitrate, never chars (config was fewer chars yet
+// 21% more tokens as TOON). Within the margin the verified form wins,
+// preserving TOON readability on ties; integer math, exact boundary.
+function minifiedWins(miniTokens, currentTokens, currentIsVerified) {
+  return currentIsVerified
+    ? miniTokens * 100 <= currentTokens * (100 - MINIFIED_MARGIN_PERCENT)
+    : miniTokens < currentTokens;
+}
+
 // --- TOON stage (port of run_toon) ------------------------------------
 function runToon(data, currentText, stages) {
   const encoded = toonEncode(data);
@@ -94,11 +235,9 @@ function runToon(data, currentText, stages) {
     stages.push(`toonify:round-trip check errored (${exc.message})`);
     return [null, null];
   }
+  let how = null, label = null;
   if (strictEqual(roundTripped, data)) {
-    stages.push(
-      `toonify:applied (${cpLen(currentText)} -> ${cpLen(encoded)} chars; ` +
-      'strict type-aware round-trip identical)');
-    return [encoded, 'strict'];
+    how = 'strict'; label = 'strict type-aware round-trip identical';
   }
   // JSON-normalized tier: representation-only differences (TOON
   // renders the float 2.0 as "2", which decodes as the int 2 — the
@@ -106,15 +245,26 @@ function runToon(data, currentText, stages) {
   // silently upgraded to "strict". The reference compares against
   // loads(dumps(data)) — the data normalized through a JSON round
   // trip — and the port mirrors that exactly.
-  const dataNormalized = parseJsonLossless(pyJsonDumps(data)).value;
-  if (jsonNormalizedEqual(roundTripped, dataNormalized)) {
-    stages.push(
-      `toonify:applied (${cpLen(currentText)} -> ${cpLen(encoded)} chars; ` +
-      'JSON-normalized round-trip identical (types normalized))');
-    return [encoded, 'json-normalized'];
+  if (!how) {
+    const dataNormalized = parseJsonLossless(pyJsonDumps(data)).value;
+    if (jsonNormalizedEqual(roundTripped, dataNormalized)) {
+      how = 'json-normalized';
+      label = 'JSON-normalized round-trip identical (types normalized)';
+    }
   }
-  stages.push('toonify:DISCARDED (decode round-trip differs) — pre-Toonify form kept');
-  return [null, null];
+  if (!how) {
+    stages.push('toonify:DISCARDED (decode round-trip differs) — pre-Toonify form kept');
+    return [null, null];
+  }
+  // FIX-059: equality cannot see excess content the decoder ignored.
+  // At encode time so pipeline can keep verified Headroom instead of
+  // failing hard at the final proof, which repeats the check.
+  if (!toonIsCanonical(encoded, roundTripped)) {
+    stages.push('toonify:DISCARDED (re-encode differs — output carries content the decoder ignores) — pre-Toonify form kept');
+    return [null, null];
+  }
+  stages.push(`toonify:applied (${cpLen(currentText)} -> ${cpLen(encoded)} chars; ${label})`);
+  return [encoded, how];
 }
 
 // --- Headroom stage (port of run_headroom) -----------------------------
@@ -138,8 +288,18 @@ function runHeadroom(text, crush, stages) {
   return [crushed, true];
 }
 
+// FIX-054 one schema, explicit nulls (mirror app_engine): field
+// presence used to vary by status, so totals code had to null-handle
+// every numeric or silently skew.
+const FILE_SCHEMA_NULLS = {
+  reason_code: null, reason: '', in_bytes: null, in_tokens: null,
+  in_sha256: null, out_bytes: null, out_tokens: null, out_sha256: null,
+  input_format: null, output_form: null, headroom_verified: false,
+  toon_verified: false, toon_verify_how: null, minified_verified: false,
+};
+
 function result(jobId, status, kw) {
-  return { job_id: jobId, status, ...kw };
+  return { job_id: jobId, status, ...FILE_SCHEMA_NULLS, stages: [], ...kw };
 }
 
 // A surrogate counts as lone when a high surrogate is not followed
@@ -191,7 +351,7 @@ export function processText(job, deps = {}) {
 function processTextInner(job, deps) {
   const jobId = job.job_id;
   const mode = job.mode;
-  const text = job.text;
+  let text = job.text;
   const stages = [];
 
   const raw = utf8.encode(text);
@@ -233,19 +393,52 @@ function processTextInner(job, deps) {
     };
   }
 
-  const rawTokens = countTokens(text);
+  // FIX-054: one leading U+FEFF is a UTF-8 BOM — stripped for parsing
+  // (a BOM inside a string survives), counted in input tokens because
+  // it was in the file that would have been pasted.
+  const hadBom = text.startsWith('\ufeff');
+  if (hadBom) {
+    text = text.slice(1);
+    stages.push('encoding:UTF-8 BOM stripped (counted in input tokens)');
+  }
+  const rawTokens = countTokens(hadBom ? '\ufeff' + text : text);
   const base = { in_bytes: raw.length, in_tokens: rawTokens, in_sha256: inSha };
 
   // --- parse --------------------------------------------------------------
   let data = null;
   let depth = 0;
+  let inputFormat = null;
   try {
-    const parsed = parseJsonLossless(text);
-    data = parsed.value;
-    depth = parsed.depth;
-  } catch {
-    data = null; // not a JSON document; the stages below record the skips
+    try {
+      const parsed = parseStrict(text);
+      data = parsed.value;
+      depth = parsed.depth;
+      inputFormat = 'json';
+    } catch (exc) {
+      if (exc instanceof NonFiniteJSON) throw exc;
+      const [documents, decline, jsonlDepth] = parseJsonl(text);
+      if (documents !== null) {
+        data = documents;
+        depth = jsonlDepth;
+        inputFormat = 'jsonl';
+        stages.push(`ndjson:${documents.length} documents (every line valid JSON, no blank lines; line order becomes list order — output is not JSONL)`);
+      } else if (decline) {
+        stages.push(`ndjson:declined (${decline})`);
+      }
+    }
+  } catch (exc) {
+    if (!(exc instanceof NonFiniteJSON)) throw exc;
+    return {
+      record: result(jobId, 'ERROR', {
+        reason_code: 'non-finite-json',
+        reason: `input contains a non-finite number (${exc.message}); NaN and Infinity are not JSON numbers — replace them with null or a string, or fix the exporter (Python json.dump emits bare NaN by default)`,
+        stages, ...base,
+      }),
+      output: null,
+    };
   }
+  base.input_format = inputFormat;
+  const originalData = data;
   if (data !== null && depth > MAX_DEPTH) {
     return {
       record: result(jobId, 'ERROR', {
@@ -276,7 +469,15 @@ function processTextInner(job, deps) {
         output: null,
       };
     }
-    const [crushed, ok] = runHeadroom(text, deps.crush, stages);
+    // FIX-054: the crusher eats one JSON document; JSONL is
+    // re-serialized as the list for it, proof target stays
+    // originalData, in_tokens stays the original file's.
+    let crusherText = text;
+    if (inputFormat === 'jsonl') {
+      crusherText = pyJsonDumps(data, false);
+      stages.push('ndjson:list re-serialized as JSON for the crusher');
+    }
+    const [crushed, ok] = runHeadroom(crusherText, deps.crush, stages);
     if (ok) {
       current = crushed;
       headroomApplied = true;
@@ -316,6 +517,31 @@ function processTextInner(job, deps) {
     stages.push('toonify:skipped (input is not JSON)');
   }
 
+  // --- FIX-066 minified candidate (opt-in; see helper header) -----------
+  // Whole-document JSON only — minifying JSONL into an array is a
+  // format change beyond the admitted list semantics.
+  let minifiedVerified = false;
+  let outputForm = toonVerified ? 'toon' : headroomApplied ? 'headroom' : 'original';
+  if (job.allow_minified_json && inputFormat === 'json' && originalData !== null) {
+    const mini = minifiedCandidate(originalData, text);
+    if (mini !== null) {
+      const miniTokens = countTokens(mini);
+      const currentTokens = countTokens(current);
+      if (minifiedWins(miniTokens, currentTokens, toonVerified || headroomApplied)) {
+        stages.push(`minified-json:applied (~${currentTokens} -> ~${miniTokens} tokens vs ${outputForm}; strict round-trip identical; output is JSON, not TOON — .json naming required)`);
+        current = mini;
+        minifiedVerified = true;
+        outputForm = 'minified-json';
+        toonVerified = false;
+        toonVerifyHow = null;
+        headroomApplied = false;
+        toonFailedHard = false;
+      } else {
+        stages.push(`minified-json:not chosen (~${miniTokens} tokens vs ~${currentTokens} ${outputForm}; ${MINIFIED_MARGIN_PERCENT}% margin preserves the verified form)`);
+      }
+    }
+  }
+
   if (toonFailedHard) {
     return {
       record: result(jobId, 'FAILED-VERIFY-TOON', {
@@ -331,7 +557,7 @@ function processTextInner(job, deps) {
   const outTokens = countTokens(current);
   if (outTokens >= rawTokens) {
     stages.push(`token-gain:NO-GAIN (final ~${outTokens} tokens >= raw ~${rawTokens})`);
-    const reason = data === null
+    const reason = inputFormat === null
       ? 'not JSON — nothing for the lossless tools to restructure'
       : 'tokens not reduced';
     return {
@@ -376,6 +602,11 @@ function processTextInner(job, deps) {
       if (finalHow === null || finalHow !== toonVerifyHow) {
         throw new Error('written TOON decodes to different data than was encoded');
       }
+      // FIX-059 on the final output: phantom content cannot survive
+      // canonical re-encode, though decode-equality cannot see it.
+      if (!toonIsCanonical(written, decodedFinal)) {
+        throw new Error('written TOON carries content the decoder ignores (re-encode differs)');
+      }
     } catch (exc) {
       return {
         record: result(jobId, 'FAILED-VERIFY-TOON', {
@@ -394,7 +625,6 @@ function processTextInner(job, deps) {
     try {
       const proofText = toonVerified ? headroomOutput : written;
       const recovered = recoverHeadroomOutput(proofText);
-      const originalData = parseJsonLossless(text).value;
       if (!recoveryEqual(recovered, originalData)) {
         throw new Error('recovered data differs from input data');
       }
@@ -407,12 +637,33 @@ function processTextInner(job, deps) {
     }
   }
 
+  if (minifiedVerified) {
+    // Final-output discipline, same as TOON/Headroom.
+    try {
+      if (!strictEqual(parseStrict(written).value, originalData)) {
+        throw new Error('written minified JSON differs from input data');
+      }
+    } catch (exc) {
+      return {
+        record: result(jobId, 'FAILED-VERIFY-MINIFIED', {
+          reason_code: 'minified-final-bytes',
+          reason: `final-bytes minified-JSON check failed: ${exc.message}`,
+          out_bytes: outBytes.length, out_tokens: outTokens, out_sha256: outSha,
+          output_form: outputForm, stages, ...base,
+        }),
+        output: null,
+      };
+    }
+    stages.push('minified-json:verified on final written bytes');
+  }
+
   return {
     record: result(jobId, 'OK', {
       reason_code: 'ok', reason: '',
       out_bytes: outBytes.length, out_tokens: outTokens, out_sha256: outSha,
+      output_form: outputForm,
       headroom_verified: headroomVerified, toon_verified: toonVerified,
-      toon_verify_how: toonVerifyHow,
+      toon_verify_how: toonVerifyHow, minified_verified: minifiedVerified,
       stages, ...base,
     }),
     output: written,

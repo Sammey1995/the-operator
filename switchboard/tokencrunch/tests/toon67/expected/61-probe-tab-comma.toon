@@ -1,1 +1,2 @@
-lines: ["x,\ty"]
+lines[1]:
+  - "x,\ty"

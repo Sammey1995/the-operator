@@ -153,8 +153,18 @@ export function formatFloat(v) {
   }
   const abs = Math.abs(v);
   if (abs < 1e-100 || abs >= 1e100) return s;
-  const fixed = pyFixed(v, abs >= 1 ? 10 : 15);
-  return fixed.replace(/0+$/, '').replace(/\.$/, '');
+  const fixed = pyFixed(v, abs >= 1 ? 10 : 15)
+    .replace(/0+$/, '').replace(/\.$/, '');
+  // FIX-053 (Dec 17, 2026), paired with Python format_float: fixed
+  // point only when it ROUND-TRIPS. :.15f cannot carry a small float
+  // (200/200 random mantissas lossy at every exponent 1e-100..1e-5;
+  // 1e-100 rendered "0"), so one probability like 1.23e-7 made the
+  // pipeline gate discard TOON for the whole document. The repr is
+  // shortest-round-trip by construction, and both decoders read
+  // scientific notation, so keeping it when fixed point loses data
+  // costs no format change. Inputs whose fixed form was exact keep
+  // identical bytes — only previously-lossy values change.
+  return Number(fixed) === v ? fixed : s;
 }
 
 /**
@@ -213,24 +223,98 @@ export function pyFixed(v, places) {
   return neg ? '-' + digits : digits;
 }
 
-// Python float() grammar (utils.needs_quoting / parse_number depend on
-// it): optional surrounding whitespace, optional sign, then digits with
-// single underscores allowed BETWEEN digits, an optional fraction and
-// exponent — or the words inf/infinity/nan, case-insensitive. JS's
-// Number() accepts a different set ('0x..', '', '  '), so the decision
-// "does Python consider this numeric" needs its own test.
-const PY_FLOAT_RE = /^\s*[+-]?((\d(_?\d)*(\.\d(_?\d)*)?|\.\d(_?\d)*)([eE][+-]?\d(_?\d)*)?|inf(inity)?|nan)\s*$/i;
-const PY_INT_RE = /^\s*[+-]?\d(_?\d)*\s*$/;
+// Python float()/int() grammar — FIX-053 (Dec 17, 2026): this is now
+// the SHARED grammar, the same one toon.mjs needsQuoting and Python
+// toon2/utils.py _NUMERIC_STRING_RE carry, plus the surrounding
+// whitespace and inf/nan words only a parser (not a quoting decision)
+// needs. Before, these regexes were ASCII \d and demanded a digit
+// after the dot, while needsQuoting had been fixed in FIX-049 — so the
+// JS encoder's own simulation called ["1.", x], ["1.e3"] and
+// Arabic-Indic-digit strings safe in inline/table form, its gate
+// passed, and the PYTHON decoder silently read 1.0 / 1000.0 / 123.
+// Each engine verified clean while reading different data, which is
+// the worst failure a lossless compressor has. A quoting grammar and
+// a parsing grammar that disagree WILL do this; there is one grammar
+// now, and cross-decode tests (JS-encoded read by Python and the
+// reverse) pin it, not just own-engine round-trips.
+//
+// Details that are load-bearing:
+// - \p{Nd}, not \d: Python int()/float() accept every Unicode decimal
+//   digit, mixed scripts included ('1e٥', '١_٢').
+// - Trailing dot allowed ('1.', '1.e3'), leading dot allowed ('.5'),
+//   single underscores only BETWEEN digits — CPython's rules exactly.
+// - The whitespace class is CPython's float() set, spelled out: JS \s
+//   includes U+FEFF (Python float refuses it) and Python str.strip()
+//   includes \x1c-\x1f (float refuses those too), so neither
+//   language's shorthand is the right set.
+// - Residual, named honestly: \p{Nd} follows each runtime's Unicode
+//   version, so a script added between the fleet's Node and Python
+//   Unicode versions could still classify differently. Pinning an
+//   explicit range table in both engines is the fix if that ever
+//   matters; no such digit exists in any real input today.
+const PY_WS = '[\\t\\n\\x0b\\x0c\\r \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
+const PY_DIGITS = '\\p{Nd}(?:_?\\p{Nd})*';
+const PY_FLOAT_RE = new RegExp(
+  `^${PY_WS}*[+-]?(?:(?:${PY_DIGITS}(?:\\.(?:${PY_DIGITS})?)?|\\.${PY_DIGITS})`
+  + `(?:[eE][+-]?${PY_DIGITS})?|inf(?:inity)?|nan)${PY_WS}*$`, 'iu');
+const PY_INT_RE = new RegExp(`^${PY_WS}*[+-]?${PY_DIGITS}${PY_WS}*$`, 'u');
+const PY_WS_EDGES_RE = new RegExp(`^${PY_WS}+|${PY_WS}+$`, 'gu');
+const ND_RE = /^\p{Nd}$/u;
+
+// Decimal value of a \p{Nd} character, without a range table to drift:
+// Unicode decimal digits come in contiguous 0-9 blocks (the one longer
+// run, the mathematical digits U+1D7CE..U+1D7FF, is five such blocks
+// back to back), so walking back to the start of the Nd run and taking
+// the offset mod 10 IS the digit value, in whatever Unicode version
+// this runtime carries. Cached per character — a table of Arabic-Indic
+// ids should not re-walk per cell.
+const _ndValueCache = new Map();
+function ndValue(ch) {
+  let v = _ndValueCache.get(ch);
+  if (v === undefined) {
+    const cp = ch.codePointAt(0);
+    let start = cp;
+    while (start > 0 && ND_RE.test(String.fromCodePoint(start - 1))) start--;
+    v = (cp - start) % 10;
+    _ndValueCache.set(ch, v);
+  }
+  return v;
+}
+
+/** A grammar-valid Python number as the ASCII text BigInt()/Number()
+ * can read: Python whitespace off the edges, underscores out, every
+ * Unicode decimal digit mapped to its ASCII digit. Only called after
+ * the grammar has accepted the string, so nothing here decides
+ * validity — it translates, it does not judge. */
+function pyNumberAscii(s) {
+  let out = '';
+  for (const ch of s.replace(PY_WS_EDGES_RE, '')) {
+    if (ch === '_') continue;
+    out += ND_RE.test(ch) ? String(ndValue(ch)) : ch;
+  }
+  return out;
+}
 
 /** True when Python's float(value) would succeed. */
 export function pyFloatParses(s) {
   return PY_FLOAT_RE.test(s);
 }
 
+/** Python float(value) for a grammar-valid string. The inf/infinity/
+ * nan words are handled here because Number('inf') is NaN in JS — the
+ * recovery float cell used to turn a Python inf into a JS NaN. */
+export function pyFloatValue(s) {
+  const ascii = pyNumberAscii(s);
+  const lower = ascii.toLowerCase();
+  if (/(^|[+-])nan$/.test(lower)) return NaN;
+  if (lower.includes('inf')) return lower.startsWith('-') ? -Infinity : Infinity;
+  return Number(ascii);
+}
+
 /** Python int(value) as a BigInt, or null when it would raise. */
 export function pyIntParse(s) {
   if (!PY_INT_RE.test(s)) return null;
-  return BigInt(s.trim().replace(/_/g, ''));
+  return BigInt(pyNumberAscii(s));
 }
 
 /**
@@ -246,7 +330,7 @@ export function parseNumber(s) {
     return big !== null ? JNum.int(big) : s;
   }
   if (pyFloatParses(s)) {
-    return JNum.float(Number(s.trim().replace(/_/g, '')));
+    return JNum.float(pyFloatValue(s));
   }
   return s;
 }

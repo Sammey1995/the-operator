@@ -96,7 +96,18 @@ for (const [name, vals] of Object.entries(COLUMNS)) {
 
 // --- 4. Fail-closed diagnostics ---------------------------------------------
 {
-  const doc = P('[{"id":0,"val":{"a":1}},{"id":1,"val":"42"},{"id":2,"val":42}]');
+  // FIX-049 (Dec 17, 2026): the original 3-row version of this doc no
+  // longer reaches v2 — quoted numeric strings made its list form
+  // lossless and a tagged table is not 15% smaller at 3 rows, so the
+  // planner correctly keeps the list. The same three shapes repeated
+  // to 36 rows is a table worth tagging, which is what these
+  // corruption checks need; row 2 is still the number 42.
+  const rows = [];
+  for (let i = 0; i < 36; i++) {
+    const val = i % 3 === 0 ? '{"a":1}' : i % 3 === 1 ? '"42"' : '42';
+    rows.push(`{"id":${i},"val":${val}}`);
+  }
+  const doc = P(`[${rows.join(',')}]`);
   const enc = encode(doc);
   const lines = enc.split('\n');
   const ti = lines.findIndex((l) => l.includes('@tags '));

@@ -1,1 +1,2 @@
-lines: ["one\ntwo"]
+lines[1]:
+  - "one\ntwo"

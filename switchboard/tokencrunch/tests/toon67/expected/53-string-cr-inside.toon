@@ -1,1 +1,2 @@
-lines: [ab]
+lines[1]:
+  - "a\rb"

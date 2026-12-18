@@ -3,12 +3,19 @@ Browser-based ChatGPT controller using Playwright
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
 import re
+import socket
+import struct
 import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 import platform
 import time
 import traceback
@@ -134,10 +141,31 @@ EMPTY_STATE_SELECTORS = (
 # because on a genuinely fresh page zero turn-selector matches is the
 # HEALTHY state — only structural turns present in the DOM prove the
 # page holds a conversation the selectors should be seeing.
+# Dec 17, 2026 (live Mint probe): the current UI has NEITHER of the
+# two older wrappers — a two-exchange thread measured zero
+# conversation-turn testids and zero main articles, so the census's
+# structural gate was blind (its recorded baseline says structural 0).
+# The live wrapper is [data-virtualized-turn], one per EXCHANGE
+# (user bubble + answer together), which is also why the census gate
+# below is >= 1: one virtualized turn already proves a conversation
+# is on the page, where the old per-message articles needed two.
 STRUCTURAL_TURN_SELECTORS = (
+    '[data-virtualized-turn]',
     '[data-testid^="conversation-turn-"]',
     'main article',
 )
+
+# Which generation is CURRENT, per role — stated explicitly because
+# the generation NUMBERS do not line up across roles, and treating
+# "gen2" as "fallback" for both was a live false alarm (Dec 17, 2026):
+# the user side's gen2 ([data-user-message-bubble]) IS the current
+# markup the Dec 15 repair found, while the assistant side's current
+# body is gen1 ([data-dil-response]). The census warned
+# WARN_MARKUP_FALLBACK on a perfectly healthy signed-in page for
+# exactly this reason. A fallback warning now means what it says:
+# the current generation is ABSENT and only another one matches.
+CURRENT_USER_GENERATION = "gen2"
+CURRENT_ASSISTANT_GENERATION = "gen1"
 
 # The composer, counted by the census: turn counts are only meaningful
 # when a composer exists (gemini-api's anchor), and a chat page with
@@ -152,12 +180,33 @@ COMPOSER_SELECTOR = '#prompt-textarea, div.ProseMirror[contenteditable=true]'
 # table) element, while chrome fragments are bare text in a div.
 BLOCK_PROSE_SELECTOR = "p, li, pre, table, blockquote, h1, h2, h3, h4, h5, h6"
 
-# Minimum accepted answer length. Deliberately small: the floor's job
-# is only to exclude empty/placeholder fragments ("Thinking…", the
-# bare "ChatGPT said:" label after cleaning) — the block-prose rule
-# and the error exclusion carry the real weight, so a short genuine
-# answer is never failed by length alone.
-MIN_ANSWER_CHARS = 8
+# Minimum accepted answer length: non-empty, and nothing more.
+# This floor was 8 until Dec 17, 2026, when a live retest proved it
+# rejects genuine short answers outright: ChatGPT answered "Reply
+# with exactly: OK" with a correct two-character "OK" inside a
+# paragraph in the bound [data-dil-response] node, the guarded read
+# refused it for the whole 20 s poll, and the seat reported "no
+# response" twice while the answer sat on the page. Length never
+# separated the cases it was meant to separate anyway — "Thinking…"
+# is 9 characters and passed the old floor, while "OK", "Yes", "No"
+# and "42" are real verdicts a panel ask legitimately requests. So
+# emptiness is the only length rule; the bound-node delta, block-prose
+# rule, error/echo exclusions, positive completion evidence in the
+# caller, and the placeholder-only pattern below carry the weight.
+MIN_ANSWER_CHARS = 1
+
+# Placeholder-ONLY text: the whole candidate is a progress label with
+# its trailing ellipsis (or bare punctuation), never a word an answer
+# could consist of. Anchored at both ends on purpose — "Thinking"
+# alone or a sentence discussing thinking stays acceptable, because
+# a prompt may ask for exactly that; only the UI's in-progress shape
+# ("Thinking…", "Generating...", "…") is refused, and the poll then
+# keeps waiting for the node to grow into the real answer.
+PLACEHOLDER_ONLY_RE = re.compile(
+    r"(?:thinking|generating|loading|working|searching)(?:\.{3,}|…)"
+    r"|\.{2,}|…+|•+",
+    re.IGNORECASE,
+)
 
 # Error / system text patterns (DeepSeek's missed hole, corroborated
 # by Grok): a send can render while the model call fails, and the UI
@@ -219,39 +268,769 @@ CENSUS_INTERVAL_S = 12 * 3600
 CENSUS_LATCH_S = 24 * 3600
 
 
+# ---------------------------------------------------------------------------
+# Dedicated-profile guard + CDP listener verification (FIX-065, Dec 17,
+# 2026). Samuel's rule (Dec 6, 2026): a panel browser must NEVER run on
+# the browser's main default profile — or another tool's. This copy is
+# self-contained because the vendored server installs standalone and
+# cannot import operator/switchboard/profile_guard.py; the pattern
+# tuple is identical to the canonical one and a test pins that.
+#
+# What was wrong: _panel_user_data_dir() did no default check at all
+# (is_dir() follows symlinks, so chatgpt-profile linked to
+# ~/.config/google-chrome WAS the seat profile), and the CDP path
+# adopted ANY Chrome listening on the configured port (default 9222,
+# the industry-default debugging port — on this fleet also the Mint VM
+# Chrome route port), taking contexts[0] and reusing an existing
+# chatgpt.com tab with no check of that process's --user-data-dir.
+# Intended reuse (this server's own earlier launch) was
+# indistinguishable from hijack, which was exactly the problem.
+#
+# Now: a listening browser is adopted only when its process is
+# identified AND its --user-data-dir resolves to a profile this seat
+# may use (the panel candidates, or OPERATOR_CHATGPT_PROFILE_DIR when
+# an install deliberately pre-launches Chrome on its own dedicated
+# profile — guard-checked like any other). A foreign or unverifiable
+# listener is refused loudly: never adopted, never killed, and no
+# second Chrome is launched over its port. No listener at all is the
+# one case that launches our own. The default port is unchanged
+# (defaults change only on Samuel's specific designation); verification
+# is what makes the common port safe.
+
+DEFAULT_PROFILE_PATTERNS = (
+    (".config", "google-chrome"),
+    (".config", "google-chrome-beta"),
+    (".config", "google-chrome-unstable"),
+    (".config", "chromium"),
+    (".config", "bravesoftware", "brave-browser"),
+    (".config", "microsoft-edge"),
+    (".config", "microsoft-edge-beta"),
+    (".config", "microsoft-edge-dev"),
+    (".mozilla", "firefox"),
+    ("snap", "chromium", "common", "chromium"),
+    ("snap", "firefox", "common"),
+    (".var", "app", "org.chromium.chromium"),
+    (".var", "app", "com.google.chrome"),
+    (".var", "app", "com.brave.browser"),
+    (".var", "app", "org.mozilla.firefox"),
+    ("library", "application support", "google", "chrome"),
+    ("library", "application support", "google", "chrome beta"),
+    ("library", "application support", "chromium"),
+    ("library", "application support", "bravesoftware", "brave-browser"),
+    ("library", "application support", "microsoft edge"),
+    ("library", "application support", "firefox"),
+    ("google", "chrome", "user data"),
+    ("google", "chrome beta", "user data"),
+    ("chromium", "user data"),
+    ("bravesoftware", "brave-browser", "user data"),
+    ("microsoft", "edge", "user data"),
+    ("mozilla", "firefox", "profiles"),
+    ("appdata", "roaming", "mozilla", "firefox"),
+)
+
+
+class CDPProfileError(RuntimeError):
+    """The browser on the CDP port is not provably this seat's.
+
+    Raised instead of adopting it, always — sending prompts into an
+    unverified browser's existing tab and attributing its answers to
+    the seat is the failure this guard exists to prevent."""
+
+
+def _profile_components(path):
+    return tuple(part.casefold()
+                 for part in re.split(r"[\\/]+", str(path))
+                 if part not in ("", "."))
+
+
+def _is_default_profile_path(path):
+    """Default location, inside one, or a home/config root — on both
+    the given spelling and the symlink-resolved location. Mirrors
+    profile_guard.is_default_profile_dir; see there for the cases."""
+    def bad(candidate):
+        parts = _profile_components(candidate)
+        if not parts or parts[-1] == ".config" or parts == ("root",):
+            return True
+        if len(parts) >= 2 and parts[-2] in ("home", "users") \
+                and len(parts) <= 3:
+            return True
+        for pattern in DEFAULT_PROFILE_PATTERNS:
+            n = len(pattern)
+            if any(parts[i:i + n] == pattern
+                   for i in range(len(parts) - n + 1)):
+                return True
+        return False
+
+    expanded = os.path.expandvars(os.path.expanduser(str(path)))
+    if bad(expanded):
+        return True
+    resolved = os.path.realpath(os.path.abspath(expanded))
+    return bad(resolved) or _normalized_profile(resolved) == \
+        _normalized_profile(os.path.expanduser("~"))
+
+
+def _normalized_profile(path):
+    resolved = os.path.realpath(os.path.abspath(
+        os.path.expandvars(os.path.expanduser(str(path)))))
+    # Darwin folded explicitly: posixpath.normcase is a no-op and
+    # case-insensitive APFS makes the lowercase spelling the same dir.
+    return resolved.casefold() if sys.platform == "darwin" \
+        else os.path.normcase(resolved)
+
+
+def _panel_profile_candidates():
+    panel_area = Path.home() / ".config" / "the-operator"
+    return [
+        Path.home() / "Library" / "Application Support" / "Google" / "Chrome-Automation",
+        panel_area / "chatgpt-profile",
+        panel_area / "muse",
+    ]
+
+
+def _configured_profile_dir():
+    """OPERATOR_CHATGPT_PROFILE_DIR: the deliberate escape for an
+    install that pre-launches Chrome on its own dedicated profile
+    (not a panel candidate). Guard-checked — naming the owner's
+    default profile here is refused, not honoured."""
+    configured = os.environ.get("OPERATOR_CHATGPT_PROFILE_DIR")
+    if not configured or not configured.strip():
+        return None
+    path = Path(os.path.expandvars(os.path.expanduser(configured.strip())))
+    if _is_default_profile_path(path):
+        raise CDPProfileError(
+            f"OPERATOR_CHATGPT_PROFILE_DIR={path} is a browser default "
+            f"profile location (or a link into one); panel seats always "
+            f"run on their own dedicated profile (Samuel's rule, Dec 6 2026)")
+    return path
+
+
 def _panel_user_data_dir() -> Path:
     """Resolve the dedicated Chrome profile this server may launch with.
 
-    Samuel's rule (Dec 6, 2026): a panel browser must NEVER run on the
-    browser's main default profile. Earlier builds of this controller
-    launched Chrome with the owner's real profile on Windows
-    (%LOCALAPPDATA%\\Google\\Chrome\\User Data) and Linux
-    (~/.config/google-chrome): the automation then shared cookies,
-    history and profile locks with the owner's own browser — and when
-    that browser was already running, the launch mostly handed its URL
-    to the owner's window and exited. Resolution order (the same rule
-    the panel operator enforces in operator/switchboard/profile_guard.py; this
-    copy is self-contained because the vendored server installs
-    standalone and cannot import the operator):
+    Resolution order (the same rule the panel operator enforces in
+    operator/switchboard/profile_guard.py):
+      0. OPERATOR_CHATGPT_PROFILE_DIR when an install names its own
+         dedicated profile (guard-checked);
       1. a dedicated profile the panel previously made for this seat —
          the long-standing macOS Chrome-Automation dir, or a panel-area
          profile from an earlier run;
       2. otherwise create and use a profile named "muse" inside the
          panel's own area (~/.config/the-operator/muse).
-    The OS default profile locations are never returned.
+    FIX-065: every candidate is guard-checked on its RESOLVED location
+    before it can be returned. A candidate symlinked into the owner's
+    default profile is refused loudly rather than skipped silently —
+    skipping would create a fresh profile and read as a mysterious
+    sign-out, hiding the misdirected link someone must fix.
     """
-    panel_area = Path.home() / ".config" / "the-operator"
-    candidates = [
-        Path.home() / "Library" / "Application Support" / "Google" / "Chrome-Automation",
-        panel_area / "chatgpt-profile",
-        panel_area / "muse",
-    ]
-    for candidate in candidates:
+    configured = _configured_profile_dir()
+    if configured is not None:
+        configured.mkdir(parents=True, exist_ok=True)
+        return configured
+    for candidate in _panel_profile_candidates():
         if candidate.is_dir():
+            if _is_default_profile_path(candidate):
+                raise CDPProfileError(
+                    f"panel profile {candidate} resolves into a browser "
+                    f"default profile location (symlink?); refusing to "
+                    f"launch the seat in the owner's browser — fix or "
+                    f"remove the link")
             return candidate
-    created = panel_area / "muse"
+    created = Path.home() / ".config" / "the-operator" / "muse"
     created.mkdir(parents=True, exist_ok=True)
+    if _is_default_profile_path(created):
+        raise CDPProfileError(
+            f"panel area {created} resolves into a browser default "
+            f"profile location; refusing to launch")
     return created
+
+
+def _expected_cdp_profiles():
+    """Profiles a CDP listener may provably be running to be adopted:
+    the configured dedicated profile when named, else the panel
+    candidates (any of them — an earlier run may have launched on the
+    candidate that existed then). NOT "any non-default profile": that
+    would still adopt another tool's dedicated Chrome."""
+    configured = _configured_profile_dir()
+    if configured is not None:
+        return [configured]
+    return _panel_profile_candidates()
+
+
+def _cdp_endpoint(cdp_url):
+    """(host, port) from a CDP URL in any configured spelling."""
+    text = str(cdp_url).strip()
+    if "://" not in text:
+        text = "http://" + text
+    parsed = urllib.parse.urlparse(text)
+    if not parsed.hostname or not parsed.port:
+        raise CDPProfileError(
+            f"CDP URL {cdp_url!r} has no host:port to verify a listener on")
+    return parsed.hostname, parsed.port
+
+
+def _user_data_dir_from_argv(parts):
+    """Last --user-data-dir wins, both spellings (see profile_guard).
+
+    The one exception is the rewritten-title shape (one space-joined
+    element, see the block below): there are no element boundaries left
+    to apply last-wins to, so the flat parser decides -- and it refuses
+    differing duplicates instead of picking one."""
+    value = None
+    parts = list(parts)
+    if _is_process_title(parts):
+        return _user_data_dir_from_command(parts[0])
+    for i, part in enumerate(parts):
+        if part.startswith("--user-data-dir="):
+            value = part.split("=", 1)[1].strip('"')
+        elif part == "--user-data-dir" and i + 1 < len(parts):
+            value = parts[i + 1].strip('"')
+    return value or None
+
+
+# FIX-065 follow-up (Dec 17, 2026, live Mint VM): Chrome rewrites its
+# Linux process title as ONE space-joined string, so /proc/<pid>/cmdline
+# splits on \0 into a single element -- "/opt/google/chrome/chrome
+# --user-data-dir=/home/samuel/.chrome-muse about:blank" -- and a
+# per-element argv scan finds no --user-data-dir at all. That failed
+# closed (nothing foreign was adopted) but broke every Linux
+# pre-launched-Chrome seat. A one-element argv containing whitespace is
+# therefore parsed as the flat command string it is, with the parser
+# below. Multi-element argv is NEVER re-joined: there the boundaries are
+# real, and a positional element that merely contains
+# " --user-data-dir=..." (a URL with spaces, say) must not be promoted
+# to a switch.
+#
+# Threat model, honestly: the process table is self-reported. A same-uid
+# process can write any argv or title it likes, \0-separated or not, so
+# this fallback gives an impersonator nothing the argv path did not
+# already give it. What the guard defends against is ACCIDENTAL adoption
+# -- the owner's default Chrome, another tool's dedicated Chrome, a stale
+# browser -- and that defence is unchanged: the resolved directory must
+# equal this seat's dedicated profile exactly (and, on the CDP path,
+# loopback only with every listener checked). Where a flat string is genuinely ambiguous the parser
+# refuses rather than guessing (see the duplicate and quote rules).
+
+
+def _is_process_title(parts):
+    """True for the rewritten-title shape: exactly one argv element, and
+    it contains whitespace. A lone executable path with spaces also
+    matches, harmlessly -- the flat parser then finds no switch in it."""
+    return len(parts) == 1 and any(c.isspace() for c in parts[0])
+
+
+def _user_data_dir_values_from_command(command):
+    """Every --user-data-dir value in a flat command string (a rewritten
+    Linux process title, Windows CIM, macOS ps), or [] when there is none
+    or the string is malformed.
+
+    Rules, each one a refusal to guess:
+    * The switch must start a token (string start or whitespace, plus the
+      opening quote of a Windows whole-token-quoted switch). A
+      --user-data-dir buried inside another token -- a URL query, a
+      --foo= value -- is not a switch and is ignored.
+    * A quoted value ends at its closing quote. An unquoted value runs
+      to the next switch, to a URL positional (https://, about:blank,
+      chrome://, ... -- the shapes a browser is actually launched with),
+      or to the end, so a profile path with spaces survives whole. That
+      direction matters: truncating at the first space would turn the
+      foreign sibling "/seat/profile extra" into this seat's profile,
+      while running long only ever produces a mismatch and a refusal.
+      An unknown trailing token is likewise swallowed into the value
+      and refused by the exact-profile comparison, never trimmed off.
+    * A stray double quote anywhere but the one legitimate place (the
+      closing quote of a Windows whole-token-quoted switch) means the
+      quoting is unbalanced and the boundaries are unknowable: no values.
+    """
+    # URL schemes a browser positional realistically carries. Deliberately
+    # a named list, not "anything with a colon": a generic scheme rule
+    # would also terminate a profile path whose later component happens
+    # to contain a colon, truncating toward a wrong accept.
+    terminator = (
+        r'(?=\s+(?:"?--\S|"?https?://|"?about:|"?chrome(?:-extension)?://'
+        r'|"?data:|"?file://|"?devtools://|"?view-source:|"?blob:)|\s*$)')
+    pattern = (
+        r'(?:^|\s)"?--user-data-dir'
+        r'(?:=(?:"([^"]+)"|(.+?)' + terminator + r')'
+        r'|\s+(?:"([^"]+)"|(.+?)' + terminator + r'))')
+    values = []
+    for match in re.finditer(pattern, str(command)):
+        quoted = match.group(1) or match.group(3)
+        if quoted:
+            values.append(quoted.strip())
+            continue
+        value = (match.group(2) or match.group(4) or "").strip()
+        if value.endswith('"') and value.count('"') == 1:
+            # Windows list2cmdline quotes the WHOLE token when the path
+            # has spaces ("--user-data-dir=C:\a b\muse"), leaving the
+            # closing quote on the captured value.
+            value = value[:-1].strip()
+        if not value or '"' in value:
+            return []      # unbalanced quoting: unknowable, not a guess
+        values.append(value)
+    return [v for v in values if v]
+
+
+def _user_data_dir_from_command(command):
+    """The single --user-data-dir of a flat command string, or None.
+
+    Differing duplicates refuse (None), unlike true argv where last-wins
+    is Chromium's own rule: in a flat string a second, different switch
+    may be a real duplicate OR text inside a positional that the joining
+    made to look like a switch, and nothing in the string can tell those
+    apart. Refusing costs a loud, fixable launch failure; guessing could
+    adopt the wrong browser. Repeats of the SAME value are unambiguous.
+    """
+    values = _user_data_dir_values_from_command(command)
+    if len(set(values)) != 1:
+        return None
+    return values[0]
+
+def _proc_net_listen_inodes(text, port):
+    """Socket inodes LISTENing on `port` in /proc/net/tcp{,6} text.
+    State 0A is LISTEN; the local address is HEXIP:HEXPORT."""
+    inodes = set()
+    for line in str(text).splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 10 or fields[3] != "0A":
+            continue
+        try:
+            local_port = int(fields[1].rsplit(":", 1)[1], 16)
+        except (ValueError, IndexError):
+            continue
+        if local_port == port:
+            inodes.add(fields[9])
+    return inodes
+
+
+# FIX-065 Android/proot residual (Dec 17, 2026, live S9+ evidence).
+#
+# Android denies /proc/net/tcp{,6} outright (PermissionError, Termux
+# and proot alike; netstat has no AF_INET support, ss is absent), so
+# the socket-inode route above can NEVER name the listener there --
+# every ChatGPT seat on the Android fleet refused its own tchrome.
+# What Android does allow is the own-uid process table: /proc/<pid>/
+# cmdline, fd/ and status of Termux's own processes are fully
+# readable inside proot, and Chromium's SingletonLock names the main
+# pid. There is NO DevToolsActivePort in an explicit-port profile
+# (checked live), so that file cannot carry the proof either.
+#
+# The missing link is only "which pid is listening", and Chromium
+# itself answers it: CDP SystemInfo.getProcessInfo on the browser
+# websocket reports the browser process's real pid (live S9+:
+# pid 14394, exactly the SingletonLock pid, cmdline
+# --user-data-dir=/root/.chrome-termux --remote-debugging-port=9222).
+# So when -- and ONLY when -- neither /proc/net table is readable,
+# the guard asks the listener for its browser pid (that one method,
+# twice, requiring the same pid; no page, tab or content is read),
+# then verifies that pid in /proc exactly as the inode route would:
+# readable cmdline, --remote-debugging-port equal to the configured
+# port, SingletonLock agreement when the lock is present, and finally
+# _check_cdp_listener's unchanged exact-profile rule. Normal Linux
+# (tables readable) and Windows/macOS never take this path.
+#
+# Threat model, honestly, and unchanged from the inode route: this
+# defends against ACCIDENTAL adoption, not a same-uid impersonator.
+# A foreign Chrome truthfully reports its own pid and fails the
+# profile rule; another Android app's browser reports a pid whose
+# /proc entry this uid may not read, so it stays unverifiable; a
+# non-CDP listener, a dead pid, a reused pid whose cmdline is not
+# this seat's Chrome, a stale SingletonLock naming a different pid,
+# and a websocket URL pointing at another host/port all refuse.
+# A same-uid process deliberately faking CDP and naming our Chrome's
+# pid could fool it -- but that same uid could equally listen with a
+# forged --user-data-dir argv and fool the inode route, or read the
+# profile directly. Samuel's own account is out of scope, exactly as
+# the process-title block above already states. Nothing here is a
+# launcher-written record, so there is no stale record to trust:
+# every check is against the live listener and the live process.
+
+
+def _cdp_browser_pid(host, port, timeout=4):
+    """("absent", None) on a refused loopback connect, ("pid", int)
+    when the CDP listener names its browser process twice the same,
+    else ("unverifiable", reason). Absent requires ConnectionRefused
+    specifically: a timeout, reset, HTTP error or non-JSON answer
+    means something may be holding the port, which must never read
+    as free to launch over."""
+    shown = f"[{host}]" if ":" in host else host
+    # No proxy, ever: this is a loopback identity probe, and an
+    # inherited HTTP_PROXY would send it (and the answer's trust)
+    # somewhere else entirely.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{shown}:{port}/json/version",
+                         timeout=timeout) as fh:
+            version = json.loads(fh.read(65536).decode("utf-8", "replace"))
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ConnectionRefusedError):
+            return "absent", None
+        return "unverifiable", f"/json/version failed ({exc.reason!r})"
+    except Exception as exc:
+        return "unverifiable", f"/json/version unreadable ({exc!r})"
+    ws = urllib.parse.urlparse(str(version.get("webSocketDebuggerUrl") or ""))
+    # Never follow the answer to another endpoint: the websocket must
+    # be the browser target on the very port being verified, on
+    # loopback, and we still connect to the CONFIGURED host.
+    if ws.scheme != "ws" or ws.port != port or \
+            ws.hostname not in ("127.0.0.1", "localhost", "::1") or \
+            not re.fullmatch(r"/devtools/browser/[^/]+", ws.path or ""):
+        return "unverifiable", "webSocketDebuggerUrl is not this port's browser target"
+    try:
+        pids = _cdp_process_info_pids(host, port, ws.path, timeout)
+    except Exception as exc:
+        return "unverifiable", f"SystemInfo.getProcessInfo failed ({exc!r})"
+    if len(pids) != 2 or pids[0] != pids[1]:
+        return "unverifiable", f"browser pid not stable across two asks ({pids})"
+    return "pid", pids[0]
+
+
+def _cdp_process_info_pids(host, port, path, timeout=4):
+    """Two SystemInfo.getProcessInfo browser pids over one websocket.
+
+    A dependency-free RFC 6455 client for exactly this exchange,
+    because the guard must not need Playwright (adopting the browser
+    to identify it would be backwards) or a websockets package the
+    standalone MCP install may not carry. Bounded on every axis --
+    timeout, frame count, payload size -- and anything unexpected
+    (fragmentation, close, an error reply, zero or several browser
+    processes) raises, which the caller reads as unverifiable.
+    Only getProcessInfo is sent: no target, page or content method."""
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        shown = f"[{host}]" if ":" in host else host
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        sock.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: {shown}:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n".encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk or len(buf) > 16384:
+                raise ValueError("websocket handshake did not complete")
+            buf += chunk
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise ValueError("websocket upgrade refused")
+
+        def read(count):
+            nonlocal buf
+            while len(buf) < count:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise EOFError("websocket closed mid-frame")
+                buf += chunk
+            out, buf = buf[:count], buf[count:]
+            return out
+
+        def send_text(text):
+            payload = text.encode("utf-8")
+            mask = os.urandom(4)   # clients must mask (RFC 6455 5.3)
+            n = len(payload)
+            header = bytes([0x81]) + (bytes([0x80 | n]) if n < 126
+                                      else bytes([0x80 | 126])
+                                      + struct.pack(">H", n))
+            sock.sendall(header + mask + bytes(
+                b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+        pids = []
+        for request_id in (1, 2):
+            send_text(json.dumps(
+                {"id": request_id, "method": "SystemInfo.getProcessInfo"}))
+            for _ in range(20):    # events may interleave; not forever
+                first, second = read(2)
+                n = second & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", read(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", read(8))[0]
+                if n > 1048576:
+                    raise ValueError("oversized CDP frame")
+                mask = read(4) if second & 0x80 else None
+                payload = read(n)
+                if mask:
+                    payload = bytes(b ^ mask[i % 4]
+                                    for i, b in enumerate(payload))
+                if not first & 0x80:
+                    raise ValueError("fragmented CDP frame")
+                if (first & 0x0F) != 1:
+                    continue       # ping/pong etc.; close ends in EOF
+                message = json.loads(payload.decode("utf-8", "replace"))
+                if message.get("id") != request_id:
+                    continue
+                if "error" in message:
+                    raise ValueError(f"CDP error {message['error']!r}")
+                browsers = [p for p in message.get("result", {})
+                            .get("processInfo", [])
+                            if p.get("type") == "browser"]
+                if len(browsers) != 1 or not isinstance(
+                        browsers[0].get("id"), int) or browsers[0]["id"] <= 0:
+                    raise ValueError("no single browser process reported")
+                pids.append(browsers[0]["id"])
+                break
+            else:
+                raise ValueError("no getProcessInfo reply")
+        return pids
+    finally:
+        sock.close()
+
+
+def _cdp_pid_listeners(host, port, proc_root="/proc", probe=None):
+    """Listener list from the CDP-pid route (see the block above):
+    None when the port refuses, [] when something is there but cannot
+    be proven, else one listener dict for _check_cdp_listener --
+    carrying a "problem" when the pid is real but its command line
+    does not corroborate this port, so the refusal names the cause
+    instead of a generic unidentified."""
+    state, value = (probe or _cdp_browser_pid)(host, port)
+    if state == "absent":
+        return None
+    if state != "pid":
+        return []
+    pid = value
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as fh:
+            argv = [p.decode("utf-8", "replace")
+                    for p in fh.read().split(b"\0") if p]
+    except OSError:
+        argv = []      # dead pid, or another uid's browser: unverifiable
+    listener = {"pid": pid, "argv": argv,
+                "cwd": _readlink_quiet(
+                    os.path.join(proc_root, str(pid), "cwd"))}
+    if not argv:
+        return [listener]
+    # The process must claim THIS debugging port, unambiguously. A
+    # Chrome that failed to bind (someone else holds the port) or one
+    # debugging elsewhere must not lend its profile to this listener.
+    ports = set()
+    for part in argv:
+        ports |= {int(m) for m in re.findall(
+            r"(?:^|\s)--remote-debugging-port=(\d+)(?:\s|$)", part)}
+    if ports != {port}:
+        listener["problem"] = (
+            f"pid {pid}: CDP named it, but its command line claims "
+            f"debugging port(s) {sorted(ports) or 'none'}, not {port}")
+        return [listener]
+    # SingletonLock agreement when present and parseable: Chromium
+    # maintains <profile>/SingletonLock -> <host>-<main pid>, so a
+    # lock naming a DIFFERENT pid means the profile's live browser is
+    # not the process CDP named. Absent/unparseable proves nothing
+    # either way and is not invented into evidence.
+    data_dir = _user_data_dir_from_argv(argv)
+    if data_dir and os.path.isabs(os.path.expanduser(data_dir)):
+        lock = os.path.join(os.path.expanduser(data_dir), "SingletonLock")
+        target = _readlink_quiet(lock) or ""
+        match = re.search(r"-(\d+)$", target)
+        if match and int(match.group(1)) != pid:
+            listener["problem"] = (
+                f"pid {pid}: profile SingletonLock names pid "
+                f"{match.group(1)}, not the CDP-named process")
+    return [listener]
+
+
+def _linux_cdp_listeners(port, proc_root="/proc", host="127.0.0.1",
+                         cdp_probe=None):
+    """None when nothing listens; else [{pid, argv, cwd}] (possibly
+    empty when the socket exists but its owner cannot be read — a
+    different user's Chrome, which must read unverifiable, not absent)."""
+    inodes = set()
+    seen_table = False
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(proc_root, "net", name),
+                      encoding="utf-8", errors="replace") as fh:
+                inodes |= _proc_net_listen_inodes(fh.read(), port)
+            seen_table = True
+        except OSError:
+            continue
+    if not seen_table:
+        # Android/proot (Dec 17, 2026): /proc/net is denied, not empty.
+        # The CDP-pid route is the only identification left, and it is
+        # taken ONLY here -- a readable table (normal Linux) keeps the
+        # inode route's behaviour exactly, unverifiable owners
+        # included. A fake proc_root never touches the network unless
+        # a test injects the probe on purpose.
+        if proc_root == "/proc" or cdp_probe is not None:
+            return _cdp_pid_listeners(host, port, proc_root=proc_root,
+                                      probe=cdp_probe)
+        return []          # cannot check: unverifiable, never "absent"
+    if not inodes:
+        return None
+    wanted = {f"socket:[{inode}]" for inode in inodes}
+    listeners = []
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fd_dir = os.path.join(proc_root, entry, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue       # another user's process: owner unreadable
+        if not any(_readlink_quiet(os.path.join(fd_dir, fd)) in wanted
+                   for fd in fds):
+            continue
+        try:
+            with open(os.path.join(proc_root, entry, "cmdline"), "rb") as fh:
+                argv = [p.decode("utf-8", "replace")
+                        for p in fh.read().split(b"\0") if p]
+        except OSError:
+            argv = []
+        listeners.append({
+            "pid": int(entry), "argv": argv,
+            "cwd": _readlink_quiet(os.path.join(proc_root, entry, "cwd")),
+        })
+    return listeners
+
+
+def _readlink_quiet(path):
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
+
+
+def _run_quiet(args, timeout=10):
+    try:
+        result = subprocess.run(args, capture_output=True, text=True,
+                                timeout=timeout)
+        return result.stdout or ""
+    except Exception:
+        return None
+
+
+def _windows_cdp_listeners(port):
+    """netstat names the listening PID; CIM names its command line.
+    A PID whose command line CIM will not show (another user, no
+    rights) stays in the list with no command — unverifiable."""
+    out = _run_quiet(["netstat", "-ano", "-p", "tcp"])
+    if out is None:
+        return []
+    pids = set()
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[0].upper() == "TCP" \
+                and fields[3].upper() == "LISTENING" \
+                and fields[1].rsplit(":", 1)[-1] == str(port) \
+                and fields[4].isdigit():
+            pids.add(int(fields[4]))
+    if not pids:
+        return None
+    listeners = []
+    for pid in sorted(pids):
+        command = _run_quiet([
+            "powershell.exe", "-NoProfile", "-Command",
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}')"
+            f".CommandLine"])
+        listeners.append({"pid": pid, "argv": None,
+                          "command": (command or "").strip() or None,
+                          "cwd": None})
+    return listeners
+
+
+def _darwin_cdp_listeners(port):
+    out = _run_quiet(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"])
+    if out is None:
+        return []
+    pids = sorted({int(x) for x in out.split() if x.isdigit()})
+    if not pids:
+        return None
+    listeners = []
+    for pid in pids:
+        command = _run_quiet(["ps", "-p", str(pid), "-o", "command="])
+        listeners.append({"pid": pid, "argv": None,
+                          "command": (command or "").strip() or None,
+                          "cwd": None})
+    return listeners
+
+
+def _find_cdp_listeners(port, host="127.0.0.1"):
+    system = platform.system()
+    if system == "Windows":
+        return _windows_cdp_listeners(port)
+    if system == "Darwin":
+        return _darwin_cdp_listeners(port)
+    # host rides along only for the Android CDP-pid route, which must
+    # probe the configured loopback endpoint, not an assumed one.
+    return _linux_cdp_listeners(port, host=host)
+
+
+def _check_cdp_listener(cdp_url, expected=None, finder=None):
+    """("absent", None) when nothing listens, ("verified", info) when
+    the listener provably runs this seat's profile; CDPProfileError
+    for a foreign or unverifiable listener. Absent is the ONLY outcome
+    that may launch our own Chrome; verified is the only one that may
+    adopt. A non-loopback CDP URL cannot be process-verified from here
+    at all, so it is refused rather than trusted (a genuinely remote
+    route needs Samuel's decision, not a silent bypass)."""
+    host, port = _cdp_endpoint(cdp_url)
+    if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        raise CDPProfileError(
+            f"CDP URL {cdp_url!r} is not loopback; the listening "
+            f"browser's profile cannot be verified from this machine, "
+            f"so it will not be adopted")
+    # An injected finder keeps the old one-argument shape (tests);
+    # the real finder also gets the host for the Android route.
+    listeners = finder(port) if finder else _find_cdp_listeners(port, host)
+    if listeners is None:
+        return "absent", None
+    if not listeners:
+        raise CDPProfileError(
+            f"a browser is listening on CDP port {port} but its process "
+            f"could not be identified (another user, or no process "
+            f"table access); refusing to adopt an unverified browser")
+    allowed = {_normalized_profile(p) for p in
+               (expected if expected is not None
+                else _expected_cdp_profiles())}
+    problems = []
+    verified = None
+    for listener in listeners:
+        if listener.get("problem"):
+            # Identified but not corroborated (Android CDP-pid route):
+            # a named refusal, never a guess past it.
+            problems.append(listener["problem"])
+            continue
+        argv = listener.get("argv")
+        data_dir = (_user_data_dir_from_argv(argv) if argv
+                    else _user_data_dir_from_command(
+                        listener.get("command") or ""))
+        if not data_dir:
+            problems.append(
+                f"pid {listener.get('pid')}: no readable --user-data-dir "
+                f"(a browser on its default profile, or a command line "
+                f"this user may not read)")
+            continue
+        if not os.path.isabs(os.path.expanduser(data_dir)):
+            if not listener.get("cwd"):
+                problems.append(
+                    f"pid {listener.get('pid')}: relative --user-data-dir "
+                    f"{data_dir!r} with no readable cwd")
+                continue
+            data_dir = os.path.join(listener["cwd"], data_dir)
+        if _normalized_profile(data_dir) in allowed and \
+                not _is_default_profile_path(data_dir):
+            # Recorded, not returned yet: EVERY listener on the port
+            # must verify, because the connect could land on any of
+            # them (v4+v6, a reuse-port squatter).
+            verified = {"pid": listener.get("pid"),
+                        "profile": data_dir, "port": port}
+            continue
+        problems.append(
+            f"pid {listener.get('pid')}: --user-data-dir {data_dir} is "
+            f"not this seat's dedicated profile")
+    if verified is not None and not problems:
+        return "verified", verified
+    raise CDPProfileError(
+        f"refusing the browser on CDP port {port}: " + "; ".join(problems)
+        + ". It was not adopted, not killed, and no second Chrome was "
+          "launched over it. If that profile IS this install's dedicated "
+          "ChatGPT profile, name it in OPERATOR_CHATGPT_PROFILE_DIR; "
+          "otherwise free the port or point CDP_URL at this seat's Chrome.")
+
 
 
 # Flag set for the CDP process launch in _launch_chrome_with_debugging().
@@ -367,6 +1146,11 @@ class ChatGPTBrowserController:
         # break is reported as "turn selectors matched nothing"
         # instead of the misleading "not sent" (item 5).
         self._last_verify_outcome: str | None = None
+        # FIX-085 diagnostics for the last mismatch: lengths and the
+        # first differing offset, never the prompt text itself -- a
+        # failure must be diagnosable (collapsed UI vs wrong turn)
+        # without logging a private brief.
+        self._last_verify_diag: dict = {}
 
     async def __aenter__(self):
         await self.launch()
@@ -374,6 +1158,33 @@ class ChatGPTBrowserController:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.close()
+
+    async def _adopt_verified_cdp(self, cdp_url) -> None:
+        """Connect to a CDP browser ALREADY proven to run this seat's
+        profile (_check_cdp_listener). Reusing its existing ChatGPT tab
+        is legitimate only under that proof — it is this seat's own
+        earlier session, not a stranger's. Never call this on an
+        unchecked URL; it is the one connect_over_cdp in the file so
+        that rule has exactly one place to hold (FIX-065)."""
+        self.browser = await self.playwright.chromium.connect_over_cdp(cdp_url)
+        contexts = self.browser.contexts
+        if not contexts:
+            logger.error("No contexts found in CDP browser - this is unexpected")
+            raise Exception("CDP browser has no contexts. Please ensure Chrome is properly launched.")
+        self.context = contexts[0]
+        chatgpt_page = None
+        for page in self.context.pages:
+            if "chatgpt.com" in page.url or "chat.openai.com" in page.url:
+                chatgpt_page = page
+                break
+        if chatgpt_page:
+            self.page = chatgpt_page
+            logger.info("Connected to existing ChatGPT tab (verified profile)")
+        else:
+            self.page = await self.context.new_page()
+            logger.info("Created new tab in existing browser (verified profile)")
+        logger.info("Successfully connected via CDP")
+        self.is_cdp_connection = True
 
     async def launch(self) -> None:
         """Launch browser and navigate to ChatGPT with error recovery"""
@@ -385,100 +1196,53 @@ class ChatGPTBrowserController:
             logger.info("Launching browser...")
             self.playwright = await async_playwright().start()
 
-            # Try CDP connection first if enabled
+            # CDP, verified (FIX-065, Dec 17, 2026). The old flow
+            # connected first and asked nothing: whichever Chrome held
+            # the port became the seat, existing chatgpt.com tab and
+            # all. Now the listener's process and --user-data-dir are
+            # proven BEFORE any connect. Foreign/unverifiable raises
+            # CDPProfileError out of launch() — deliberately NOT caught
+            # into the launch-our-own path, which would fight a stranger
+            # for its port (the old code went further and killed every
+            # Chrome on the machine). Absent is the only case that
+            # launches ours, and what we launched is verified again
+            # before adoption, because the port could have been taken
+            # in between.
             if self.config.USE_CDP:
-                try:
-                    logger.info(f"Attempting CDP connection to {self.config.CDP_URL}")
-                    # Use full URL with http:// prefix  
-                    cdp_url = self.config.CDP_URL
-                    if not cdp_url.startswith('http'):
-                        # noinspection HttpUrlsUsage
-                        cdp_url = f"http://{cdp_url}"
-                    self.browser = await self.playwright.chromium.connect_over_cdp(
-                        cdp_url
-                    )
-                    # Get existing contexts
-                    contexts = self.browser.contexts
-                    if contexts:
-                        self.context = contexts[0]
-                        pages = self.context.pages
-                        # Find ChatGPT tab or create new one
-                        chatgpt_page = None
-                        for page in pages:
-                            if "chatgpt.com" in page.url or "chat.openai.com" in page.url:
-                                chatgpt_page = page
-                                break
-                        
-                        if chatgpt_page:
-                            self.page = chatgpt_page
-                            logger.info("Connected to existing ChatGPT tab")
-                        else:
-                            self.page = await self.context.new_page()
-                            logger.info("Created new tab in existing browser")
-                    else:
-                        # No contexts found - this shouldn't happen with CDP
-                        # The browser should have at least one default context
-                        logger.error("No contexts found in CDP browser - this is unexpected")
-                        raise Exception("CDP browser has no contexts. Please ensure Chrome is properly launched.")
-                    
-                    logger.info("Successfully connected via CDP")
-                    self.is_cdp_connection = True
-                except Exception as e:
-                    logger.warning(f"CDP connection failed: {e}")
-                    
-                    # Try to launch Chrome with debugging
+                cdp_url = self.config.CDP_URL
+                if not cdp_url.startswith('http'):
+                    # noinspection HttpUrlsUsage
+                    cdp_url = f"http://{cdp_url}"
+                state, info = _check_cdp_listener(cdp_url)
+                if state == "absent":
+                    logger.info("No browser on the CDP port; launching "
+                                "this seat's own Chrome")
                     if await self._launch_chrome_with_debugging():
-                        # Wait a bit for Chrome to start
                         await asyncio.sleep(get_delay("browser_startup"))
-                        
-                        # Try CDP connection again
-                        try:
-                            logger.info("Retrying CDP connection...")
-                            # Use full URL with http:// prefix  
-                            cdp_url = self.config.CDP_URL
-                            if not cdp_url.startswith('http'):
-                                # noinspection HttpUrlsUsage
-                                cdp_url = f"http://{cdp_url}"
-                            self.browser = await self.playwright.chromium.connect_over_cdp(
-                                cdp_url
-                            )
-                            # Get existing contexts instead of creating new one
-                            contexts = self.browser.contexts
-                            if contexts:
-                                self.context = contexts[0]
-                                pages = self.context.pages
-                                # Find ChatGPT tab or create new one
-                                chatgpt_page = None
-                                for page in pages:
-                                    if "chatgpt.com" in page.url or "chat.openai.com" in page.url:
-                                        chatgpt_page = page
-                                        break
-                                
-                                if chatgpt_page:
-                                    self.page = chatgpt_page
-                                    logger.info("Connected to existing ChatGPT tab after Chrome launch")
-                                else:
-                                    self.page = await self.context.new_page()
-                                    logger.info("Created new tab in existing browser after Chrome launch")
-                            else:
-                                # No contexts found - this shouldn't happen with CDP
-                                logger.error("No contexts found in CDP browser after Chrome launch")
-                                raise Exception("CDP browser has no contexts after launch. Please check Chrome startup.")
-                            
-                            logger.info("Successfully connected via CDP after launching Chrome")
-                            self.is_cdp_connection = True
-                        except Exception as retry_e:
-                            logger.error(f"CDP retry failed: {retry_e}")
-                            # Give up on CDP
-                            self.browser = None
-                            self.context = None
-                            self.page = None
+                        state, info = _check_cdp_listener(cdp_url)
+                        if state == "absent":
+                            logger.error("Chrome was launched but nothing "
+                                         "is listening on the CDP port")
+                            state = None
                     else:
-                        # Fall through to regular launch
+                        state = None
+                if state == "verified":
+                    logger.info(
+                        f"CDP listener verified: pid {info['pid']} on "
+                        f"this seat's profile {info['profile']}")
+                    try:
+                        await self._adopt_verified_cdp(cdp_url)
+                    except Exception as e:
+                        logger.error(f"CDP connection to the verified "
+                                     f"browser failed: {e}")
                         self.browser = None
                         self.context = None
                         self.page = None
-            
+                else:
+                    self.browser = None
+                    self.context = None
+                    self.page = None
+
             # Fallback handling if CDP failed
             if not self.browser:
                 if self.config.USE_CDP:
@@ -679,65 +1443,32 @@ class ChatGPTBrowserController:
                 logger.error(f"Unsupported platform: {system}")
                 return False
             
-            # Check if Chrome is already running with debugging
-            try:
-                import aiohttp
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(f"{self.config.CDP_URL}/json/version") as response:
-                        if response.status == 200:
-                            logger.info("Chrome is already running with debugging port")
-                            return True
-            except Exception:
-                logger.info("Chrome not running with debugging port, will launch it")
-            
+            # FIX-065 (Dec 17, 2026): who holds the port is proven, not
+            # probed. The old /json/version check returned True for ANY
+            # Chrome answering there, and the code after it KILLED EVERY
+            # CHROME ON THE MACHINE (pkill -f chrome / taskkill /F /
+            # AppleScript quit) when one was running without debugging —
+            # the owner's own browser included, on a seat whose whole
+            # rule is never to touch it. Neither is needed: Chromium's
+            # singleton is per user-data-dir, so this seat's dedicated
+            # profile launches alongside the owner's Chrome untouched.
+            # A verified listener means our Chrome is already up; a
+            # foreign/unverifiable one raises (never adopted, never
+            # killed, never fought for its port); absent launches ours.
+            state, _info = _check_cdp_listener(self.config.CDP_URL)
+            if state == "verified":
+                logger.info("This seat's Chrome is already running with "
+                            "the debugging port (profile verified)")
+                return True
             logger.info(f"Launching Chrome with debugging port on {system}")
-            
-            # Only close Chrome if it's running WITHOUT debugging
-            # First check if Chrome is running at all
-            if system == "Darwin":
-                check_chrome = '''
-                tell application "System Events"
-                    set chromeRunning to exists (processes where name is "Google Chrome")
-                end tell
-                return chromeRunning
-                '''
-                result = subprocess.run(['osascript', '-e', check_chrome], capture_output=True, text=True)
-                chrome_running = result.stdout.strip() == "true"
-                
-                if chrome_running:
-                    logger.info("Chrome is running without debugging port, closing it...")
-                    # Use AppleScript to gracefully quit Chrome
-                    quit_chrome = '''
-                    tell application "Google Chrome"
-                        quit
-                    end tell
-                    '''
-                    subprocess.run(['osascript', '-e', quit_chrome], capture_output=True)
-                    await asyncio.sleep(get_delay("browser_close"))  # Give Chrome time to close
-            elif system == "Windows":
-                # Check if Chrome is running
-                result = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq chrome.exe'], capture_output=True, text=True)
-                chrome_running = "chrome.exe" in result.stdout
-                
-                if chrome_running:
-                    logger.info("Chrome is running without debugging port, closing it...")
-                    subprocess.run(['taskkill', '/F', '/IM', 'chrome.exe'], capture_output=True)
-                    await asyncio.sleep(get_delay("browser_close"))
-            elif system == "Linux":
-                # Check if Chrome is running
-                result = subprocess.run(['pgrep', '-f', 'chrome'], capture_output=True)
-                chrome_running = result.returncode == 0
-                
-                if chrome_running:
-                    logger.info("Chrome is running without debugging port, closing it...")
-                    subprocess.run(['pkill', '-f', 'chrome'], capture_output=True)
-                    await asyncio.sleep(get_delay("browser_close"))
-            
+
             # Launch Chrome with debugging port on the panel's OWN
             # dedicated profile (see _panel_user_data_dir) — never the
             # browser's main default profile, which earlier builds used
             # on Windows and Linux.
-            port = self.config.CDP_URL.split(':')[-1]
+            # Parsed, not split(':')[-1] (FIX-065): a trailing
+            # slash or path in CDP_URL used to ride into the port.
+            _host, port = _cdp_endpoint(self.config.CDP_URL)
             
             # One resolver for every platform: the dedicated profile
             # the panel made for this seat, or a fresh "muse" profile
@@ -783,6 +1514,11 @@ class ChatGPTBrowserController:
             await asyncio.sleep(get_delay("browser_ready"))
             return True
             
+        except CDPProfileError:
+            # A foreign/unverifiable listener or a misdirected profile
+            # is a refusal with a name, not a launch failure to fall
+            # through from.
+            raise
         except Exception as e:
             logger.error(f"Failed to launch Chrome with debugging: {e}")
             return False
@@ -941,6 +1677,10 @@ class ChatGPTBrowserController:
         try:
             return await self._new_chat_impl()
         except Exception as e:
+            if self._last_verify_outcome == "hash_mismatch":
+                # Recovery refills and resends the message -- exactly
+                # the duplicate this guard exists to prevent.
+                raise
             # Try error recovery if available
             if self.error_recovery:
                 recovery_successful = await self.error_recovery.handle_error(e, "new_chat")
@@ -1066,6 +1806,23 @@ class ChatGPTBrowserController:
         if not self.page:
             await self.launch()
 
+        # Canary guard (Dec 17, 2026): the census fixture thread is
+        # never a legitimate send target — no consult follow-up
+        # belongs in it, and appending to it poisons the known-content
+        # fixture (proven live when a status census left the tab
+        # there and the next ask landed in it). If the tab is on the
+        # canary conversation, start a verified fresh chat first;
+        # new_chat also clears any pin recorded against the fixture.
+        # A census state that cannot be read simply has no canary to
+        # protect, so this never blocks an ordinary send.
+        try:
+            canary_id = (self._load_census_state().get("canary") or {}).get("conversation_id")
+        except Exception:
+            canary_id = None
+        if canary_id and self._conversation_id_from_url(self.page.url) == canary_id:
+            logger.info("send_message: tab was on the census canary thread; starting a fresh chat instead of appending to the fixture")
+            await self.new_chat()
+
         # FIX-002 fix pass (Layer 1 pinning): if a previous send in
         # this session pinned a conversation and the page has since
         # drifted to a different one, refuse — typing this prompt
@@ -1116,6 +1873,12 @@ class ChatGPTBrowserController:
                             return "Message sent"
                 except Exception:
                     continue
+                if self._last_verify_outcome == "hash_mismatch":
+                    # A new turn exists but did not verify: trying the
+                    # next selector, Enter, or error recovery would
+                    # resend into a conversation that already holds a
+                    # turn.  Fail closed with the diagnostics.
+                    raise RuntimeError(self._submission_failure_message())
 
             # Fallback: press Enter - reported as sent only if the submission
             # verifies; Enter does not submit in the mobile composer, and an
@@ -1220,9 +1983,19 @@ class ChatGPTBrowserController:
         turn appeared, but not ours) keeps its own distinct text."""
         where = f" {context}" if context else ""
         if self._last_verify_outcome == "hash_mismatch":
+            diag = getattr(self, "_last_verify_diag", {}) or {}
+            shape = ("the rendered turn looks COLLAPSED/truncated by the UI "
+                     "(prefix or Show-more shape) and expansion did not "
+                     "recover the full text"
+                     if diag.get("rendered_is_prefix") or diag.get("show_more_visible")
+                     else "the rendered turn is not a prefix of the sent text")
             return (f"Message submission could not be verified{where} "
                     "(a new user turn appeared, but its text does not match "
-                    "the sent text) - the message was NOT sent")
+                    f"the sent text; {shape}; sent={diag.get('sent_chars')} "
+                    f"chars rendered={diag.get('rendered_chars')} "
+                    f"first_diff={diag.get('first_diff')}) - a turn EXISTS, "
+                    "so the message was NOT resent (duplicate-turn guard); "
+                    "delivery of the full text is unproven")
         return (f"Message submission could not be verified{where} "
                 "(turn selectors matched nothing - no new user turn "
                 "appeared after the send) - the message was NOT sent")
@@ -1246,20 +2019,57 @@ class ChatGPTBrowserController:
         match = re.search(r"/c/([0-9a-fA-F-]{8,})", url)
         return match.group(1) if match else None
 
+    async def _assistant_generation_nodes(self) -> dict:
+        """PRESENTED assistant nodes per markup generation.
+
+        "Presented" is the Dec 17, 2026 live repair, and it is the
+        whole point: the current UI keeps a second, hidden copy of
+        the newest answer in the DOM (the paragen transition layer —
+        measured live on the failed Mint ask: two [data-dil-response]
+        nodes for one "OK", the presented one visible, the copy
+        visibility:hidden under aria-hidden="true" + inert, with
+        DIFFERENT message/source ids, so id-dedup cannot merge
+        them). Counting raw selector matches made the exactly-one
+        delta read 2 for every fresh answer, the binding failed
+        closed, and a correct answer on the page was reported as
+        "ChatGPT returned no response". Visibility is the UI's own
+        statement of which copy is the answer a person is reading,
+        so only visible nodes enter the accounting — in EVERY
+        generation, baseline and post-send alike, or the delta
+        would compare two different populations. This does not
+        weaken the guard: two PRESENTED new answers still fail the
+        exactly-one rule, and a node whose visibility cannot even
+        be read is counted as presented (ambiguity must fail
+        closed, never be filtered away on an error).
+        """
+        nodes = {}
+        for generation, selector in ASSISTANT_TURN_SELECTORS_BY_GENERATION.items():
+            presented = []
+            try:
+                candidates = await self.page.locator(selector).all()
+            except Exception:
+                candidates = []
+            for candidate in candidates:
+                try:
+                    visible = await candidate.is_visible()
+                except Exception:
+                    visible = True  # unreadable: keep it, fail closed
+                if visible:
+                    presented.append(candidate)
+            nodes[generation] = presented
+        return nodes
+
     async def _assistant_generation_counts(self) -> dict:
-        """Assistant-node count per markup generation.
+        """Presented assistant-node count per markup generation.
 
         The generations are counted SEPARATELY (never as the priority
         union) because the accounting rules are about agreement
         between generations: a union count would hide a generation
-        silently taking over or double-matching."""
-        counts = {}
-        for generation, selector in ASSISTANT_TURN_SELECTORS_BY_GENERATION.items():
-            try:
-                counts[generation] = await self.page.locator(selector).count()
-            except Exception:
-                counts[generation] = 0
-        return counts
+        silently taking over or double-matching. Counts derive from
+        _assistant_generation_nodes so a count and the node list a
+        caller indexes can never describe different populations.
+        """
+        return {g: len(n) for g, n in (await self._assistant_generation_nodes()).items()}
 
     @staticmethod
     def _active_generation(counts: dict) -> str | None:
@@ -1408,6 +2218,14 @@ class ChatGPTBrowserController:
             return False, "node carries error/system markers (role=alert or error class)"
         if not cleaned_text or len(cleaned_text) < MIN_ANSWER_CHARS:
             return False, f"text below the minimum length ({len(cleaned_text or '')} < {MIN_ANSWER_CHARS} chars)"
+        # Placeholder shape, not length (Dec 17, 2026 — see
+        # MIN_ANSWER_CHARS): a short verdict like "OK" must pass, so
+        # the in-progress label is refused by its exact whole-text
+        # shape instead. Returning False here keeps the caller's poll
+        # alive, which is right: a placeholder node grows into the
+        # answer in place.
+        if PLACEHOLDER_ONLY_RE.fullmatch(" ".join(cleaned_text.split())):
+            return False, "node text is only an in-progress placeholder"
         if self._sent_text_hash is not None and self._text_hash(cleaned_text) == self._sent_text_hash:
             return False, "node text is identical to the sent prompt (an echo, not an answer)"
         if self._text_is_error_notice(cleaned_text):
@@ -1447,7 +2265,11 @@ class ChatGPTBrowserController:
         """
         if self._assistant_counts_before is None or self._sent_turn_index is None:
             return None, None, "fail", "no pre-send baseline on record"
-        counts = await self._assistant_generation_counts()
+        # Nodes and counts from ONE measurement: indexing a fresh
+        # locator by a count taken a moment earlier is how a
+        # transition copy slips back in between the two reads.
+        generation_nodes = await self._assistant_generation_nodes()
+        counts = {g: len(n) for g, n in generation_nodes.items()}
         active = self._active_generation(counts)
         if active is None:
             return None, None, "pending", "no assistant selector generation matches anything yet"
@@ -1464,8 +2286,7 @@ class ChatGPTBrowserController:
             return None, active, "pending", "no new assistant node yet"
         if delta != 1:
             return None, active, "fail", f"expected exactly one new assistant node, found {delta}"
-        node = self.page.locator(ASSISTANT_TURN_SELECTORS_BY_GENERATION[active]).nth(
-            self._assistant_counts_before.get(active, 0))
+        node = generation_nodes[active][self._assistant_counts_before.get(active, 0)]
         # DOM-order proof: the bound node must come after the verified
         # user turn. If the order cannot be established, fail closed —
         # an unverifiable binding is not a binding.
@@ -1690,7 +2511,10 @@ class ChatGPTBrowserController:
         state, and an ungated census would cry wolf on every new
         chat."""
         codes = []
-        gated = fixture_page or counts["structural"] >= 2
+        # >= 1, not >= 2 (Dec 17, 2026): the live structural wrapper
+        # is one [data-virtualized-turn] per EXCHANGE, so a single
+        # one already proves a conversation the selectors should see.
+        gated = fixture_page or counts["structural"] >= 1
         if gated:
             if counts["active_user_generation"] is None:
                 codes.append("WARN_MARKUP_UNKNOWN")  # user role: structural turns exist, no generation matches
@@ -1698,18 +2522,24 @@ class ChatGPTBrowserController:
                 if "WARN_MARKUP_UNKNOWN" not in codes:
                     codes.append("WARN_MARKUP_UNKNOWN")  # assistant role likewise
             else:
-                if counts["active_assistant_generation"] != "gen1":
-                    # Consults still work on the fallback generation —
-                    # this is the deprecation advance notice, not a
-                    # failure.
-                    codes.append("WARN_MARKUP_FALLBACK")
                 if counts["structural"] > 0 and counts["assistant"][counts["active_assistant_generation"]] > counts["structural"]:
-                    # More assistant matches than turn wrappers: one
-                    # turn is matching as several blocks — the
-                    # multi-block split that feeds partial extraction.
+                    # More presented assistant matches than turn
+                    # wrappers: one turn is matching as several
+                    # blocks — the multi-block split that feeds
+                    # partial extraction. (Presented counts, so the
+                    # hidden paragen copy cannot trip this either.)
                     codes.append("WARN_MARKUP_CARDINALITY")
-            if counts["active_user_generation"] == "gen2":
-                if "WARN_MARKUP_FALLBACK" not in codes:
+            # Fallback = the CURRENT generation is absent while
+            # another still matches (see CURRENT_*_GENERATION: the
+            # numbers differ per role, and "user gen2" is the healthy
+            # current markup, not drift). Consults still work on a
+            # fallback — this is advance notice, not a failure.
+            for role_counts, current in (
+                    (counts["user"], CURRENT_USER_GENERATION),
+                    (counts["assistant"], CURRENT_ASSISTANT_GENERATION)):
+                if (role_counts.get(current, 0) == 0
+                        and any(n > 0 for n in role_counts.values())
+                        and "WARN_MARKUP_FALLBACK" not in codes):
                     codes.append("WARN_MARKUP_FALLBACK")
         if counts["composer"] == 0:
             # The composer is the census's anchor: without it the
@@ -1731,14 +2561,32 @@ class ChatGPTBrowserController:
         text is empty must never be what the selector set calls the
         answer)."""
         codes = []
-        newest_user = await self._newest_user_turn_text()
-        if newest_user is None or self._text_hash(newest_user) != canary.get("prompt_hash"):
+        # The fixture is the thread's FIRST exchange, by construction
+        # (ensure_canary_thread creates it in a verified fresh chat),
+        # so the known-content check targets the first user turn and
+        # the first presented assistant node — never the newest.
+        # Dec 17, 2026 proved why: a status census left the tab on
+        # the canary thread and the next ordinary ask appended a
+        # second exchange; a newest-node check would then warn
+        # WARN_CANARY_CONTENT forever although the fixture itself is
+        # intact and still proves the selectors. (The send-side
+        # canary guard and the census page-restore below stop new
+        # contamination; this keeps an already-appended thread a
+        # valid fixture instead of a permanent false alarm.)
+        try:
+            turns = self.page.locator(USER_TURN_SELECTOR)
+            first_user = (await turns.nth(0).inner_text(timeout=1000)
+                          if await turns.count() else None)
+        except Exception:
+            first_user = None
+        if first_user is None or self._text_hash(first_user) != canary.get("prompt_hash"):
             codes.append("WARN_CANARY_CONTENT")
-        counts = await self._assistant_generation_counts()
+        generation_nodes = await self._assistant_generation_nodes()
+        counts = {g: len(n) for g, n in generation_nodes.items()}
         active = self._active_generation(counts)
         if active is None:
             return codes + ["WARN_CANARY_CONTENT"]
-        node = self.page.locator(ASSISTANT_TURN_SELECTORS_BY_GENERATION[active]).nth(counts[active] - 1)
+        node = generation_nodes[active][0]
         try:
             cleaned = self._clean_response_text(await node.inner_text(timeout=2000))
         except Exception:
@@ -1777,7 +2625,7 @@ class ChatGPTBrowserController:
         warning that triggered it."""
         try:
             snapshot = await self.page.evaluate("""() => {
-                const els = document.querySelectorAll('[data-testid^="conversation-turn-"], main article');
+                const els = document.querySelectorAll('[data-virtualized-turn], [data-testid^="conversation-turn-"], main article');
                 return Array.from(els).slice(0, 20).map(el => ({
                     tag: el.tagName,
                     testid: el.getAttribute('data-testid'),
@@ -1823,6 +2671,12 @@ class ChatGPTBrowserController:
             pass
         canary = state.get("canary")
         fixture_page = False
+        # Where the tab was BEFORE the census borrowed it. A status
+        # probe must not relocate the seat: Dec 17, 2026, the census
+        # left the tab on the canary thread and the next ask (an
+        # ordinary no-new-chat ask) appended itself to the fixture.
+        # The census restores this URL when it is done measuring.
+        previous_url = self.page.url
         if canary and canary.get("url"):
             try:
                 await self.page.goto(canary["url"], wait_until="domcontentloaded", timeout=30000)
@@ -1904,6 +2758,16 @@ class ChatGPTBrowserController:
         if report["warnings"]:
             logger.warning(f"markup census warnings: {report['warnings']} counts={counts}")
             await self._save_markup_snapshot()
+        if fixture_page and previous_url and previous_url != self.page.url:
+            # Hand the tab back where it was found (see previous_url
+            # above). Best-effort: a failed restore is logged, never
+            # allowed to mask the census report — and the send-side
+            # canary guard still protects the fixture if the tab is
+            # stranded on it.
+            try:
+                await self.page.goto(previous_url, wait_until="domcontentloaded", timeout=30000)
+            except Exception as exc:
+                logger.warning(f"markup census: could not restore the previous page ({exc})")
         return report
 
     async def ensure_canary_thread(self) -> dict:
@@ -1973,7 +2837,26 @@ class ChatGPTBrowserController:
             count = await turns.count()
             if count == 0:
                 return None
-            return await turns.nth(count - 1).inner_text(timeout=1000)
+            turn = turns.nth(count - 1)
+            # FIX-085: ChatGPT collapses long user messages behind a
+            # "Show more" control, so inner_text of a 13.5 KB brief
+            # reads back truncated and the hash can never match --
+            # the live failure threshold (8.7 KB ok, 13.5 KB mismatch)
+            # fits a collapse, not a send failure.  Expand the turn
+            # (a display control inside OUR new turn, never consent,
+            # never the model picker) and only then read.  If expansion
+            # is unavailable the hash still fails closed below, now
+            # with diagnostics naming the collapse shape.
+            try:
+                expander = turn.locator(
+                    "button:has-text('Show more'), "
+                    "button[aria-expanded='false']").first
+                if await expander.count() > 0 and await expander.is_visible():
+                    await expander.click(timeout=1000)
+                    await asyncio.sleep(0.2)
+            except Exception:
+                pass
+            return await turn.inner_text(timeout=1000)
         except Exception:
             return None
 
@@ -2028,6 +2911,22 @@ class ChatGPTBrowserController:
                     # our submission — keep polling until the deadline,
                     # in case our turn renders after it.
                     self._last_verify_outcome = "hash_mismatch"
+                    # Shape diagnostics (FIX-085): a rendered text that
+                    # is a strict prefix of the sent text, or carries a
+                    # Show-more label, is a collapsed UI; anything else
+                    # is a different turn.  Neither is accepted -- a
+                    # prefix is NOT proof the tail was delivered -- but
+                    # the failure message can now say which happened.
+                    sent_n = " ".join((expected_text or "").split())
+                    got_n = " ".join((newest or "").split())
+                    diff = next((i for i, (a, b) in enumerate(zip(sent_n, got_n))
+                                 if a != b), min(len(sent_n), len(got_n)))
+                    self._last_verify_diag = {
+                        "sent_chars": len(sent_n), "rendered_chars": len(got_n),
+                        "first_diff": diff,
+                        "rendered_is_prefix": bool(got_n) and sent_n.startswith(got_n.rstrip("… ")),
+                        "show_more_visible": "show more" in got_n.lower(),
+                    }
             except Exception:
                 pass
             if asyncio.get_event_loop().time() >= deadline:
@@ -2052,6 +2951,10 @@ class ChatGPTBrowserController:
         else:
             if await self._verify_submission(user_turns_before, textarea, timeout_ms=3000, expected_text=expected_text):
                 return True
+            if self._last_verify_outcome == "hash_mismatch":
+                # A turn exists.  Dispatching another click sequence
+                # can only duplicate it (FIX-085/096 family).
+                return False
         try:
             for event in ("pointerdown", "mousedown", "pointerup", "mouseup", "click"):
                 await button.dispatch_event(event)
@@ -2107,11 +3010,16 @@ class ChatGPTBrowserController:
                 if status == "ok":
                     node = candidate
             if node is None:
-                counts = await self._assistant_generation_counts()
+                # Presented nodes only, here too: the raw last match
+                # on the current UI is the HIDDEN transition copy
+                # (empty inner_text), so waiting on it could never
+                # see completion evidence and burned the whole
+                # timeout on the Dec 17, 2026 failed ask.
+                generation_nodes = await self._assistant_generation_nodes()
+                counts = {g: len(n) for g, n in generation_nodes.items()}
                 active = self._active_generation(counts)
                 if active is not None:
-                    node = self.page.locator(
-                        ASSISTANT_TURN_SELECTORS_BY_GENERATION[active]).nth(counts[active] - 1)
+                    node = generation_nodes[active][-1]
             if node is not None:
                 if await self._is_error_node(node):
                     # An error node is a FINISHED (failed) response:
@@ -2225,8 +3133,19 @@ class ChatGPTBrowserController:
                 node, generation, status, reason = await self._bound_answer_node()
                 last_state = f"binding {status}: {reason}"
                 if status == "fail":
-                    logger.error(f"get_last_response: turn-local binding failed ({reason}); refusing to attribute a response")
-                    return None
+                    # NOT an instant return (Dec 17, 2026): a binding
+                    # failure can be a TRANSIENT of the UI's own
+                    # transition/hydration (copies swapping
+                    # visibility, the dil wrapper hydrating seconds
+                    # after the prose — the census settle loop exists
+                    # for the same reason), and failing on the first
+                    # poll turns a two-second animation into a lost
+                    # answer. Keep polling until the caller's
+                    # deadline; an ambiguous state is still NEVER
+                    # accepted, so a failure that persists returns
+                    # no answer exactly as before, with this state
+                    # named in the timeout log.
+                    pass
                 if status == "ok":
                     if await self._is_error_node(node):
                         logger.error(
@@ -2506,6 +3425,27 @@ class ChatGPTBrowserController:
         except Exception:
             pass
             
+        # Current composer picker (Dec 17, 2026 live probe): the
+        # header model-switcher testid is GONE from the signed-in UI
+        # (zero matches, which is why status said "model: unknown");
+        # the picker now lives in the composer as
+        # [data-composer-model-picker], its button labeled with the
+        # selected mode (measured live: "Think"). Report that label
+        # verbatim when it is short — it is the UI's own name for the
+        # selection, and inventing a model name behind it would be a
+        # guess. The picker is only READ, never opened: opening it
+        # to look around could change the seat's selection.
+        try:
+            picker_buttons = self.page.locator('[data-composer-model-picker] button')
+            for i in range(await picker_buttons.count()):
+                button = picker_buttons.nth(i)
+                if await button.is_visible():
+                    label = " ".join(((await button.text_content()) or "").split())
+                    if label and len(label) <= 40:
+                        return label
+        except Exception:
+            pass
+
         # Fallback: Look for model info in header buttons
         try:
             header_buttons = self.page.locator('header button[aria-label*="Model selector"]')

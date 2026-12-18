@@ -31,7 +31,7 @@ import { decode as toonDecode } from './toon.mjs';
 import { countTokens } from './counter.mjs';
 import { sha256Hex } from './sha256.mjs';
 import { recoverHeadroomOutput, recoveryEqual } from './recovery.mjs';
-import { hasCcrMarker } from './pipeline.mjs';
+import { hasCcrMarker, parseJsonl } from './pipeline.mjs';
 
 const utf8 = new TextEncoder();
 
@@ -78,15 +78,38 @@ export function verifyClaim(mode, inputText, outputText, deps = {}) {
   // may legitimately BE null — the JSON null document is encodable);
   // a failed parse means the engine would have produced no output at
   // all, so any claimed output is invalid on its face.
+  // FIX-054 (packet integration, Dec 17, 2026): the pipeline also
+  // admits conservative JSONL, so the verifier must too — otherwise
+  // every genuine JSONL output verifies invalid, which is how the
+  // regenerated golden corpus caught this. The rules are the
+  // pipeline's own parseJsonl, imported, never re-implemented: the
+  // data is the document list in line order, exactly the proof
+  // target the pipeline used (line boundaries as such are not
+  // preserved, and its stage log says so). A JSONL the pipeline
+  // declines (blank lines, a bad line) declines here too.
   let data = null;
   let parsed = true;
+  let inputIsJsonl = false;
   try {
     data = parseJsonLossless(inputText).value;
   } catch {
-    parsed = false;
+    try {
+      const [documents] = parseJsonl(inputText);
+      if (documents !== null) {
+        data = documents;
+        inputIsJsonl = true;
+      } else {
+        parsed = false;
+      }
+    } catch {
+      // parseJsonl throws only for non-finite JSONL, which the
+      // pipeline refuses with an ERROR and no output — so a claimed
+      // output for it is invalid on its face, same as non-JSON.
+      parsed = false;
+    }
   }
   if (!parsed) {
-    return done(false, 'input is not JSON; the engine produces no output for non-JSON input');
+    return done(false, 'input is not JSON or admitted JSONL; the engine produces no output for such input');
   }
 
   // CCR scan: the reference set is the input's own references (quoted
@@ -110,7 +133,12 @@ export function verifyClaim(mode, inputText, outputText, deps = {}) {
       if (typeof deps.crush !== 'function') {
         return done(false, 'crusher component unavailable; a pipeline claim cannot be fully verified without it');
       }
-      const stage = deps.crush(inputText).compressed;
+      // JSONL: the pipeline re-serialized the list as one JSON
+      // document for the crusher, so the recomputed stage must be
+      // crushed from that same text — crushing the raw JSONL could
+      // legitimately differ and would fail a genuine claim.
+      const stage = deps.crush(
+        inputIsJsonl ? pyJsonDumps(data, false) : inputText).compressed;
       const recoveredStage = recoverHeadroomOutput(stage);
       checks.headroom_recovery = recoveryEqual(recoveredStage, data);
       if (!checks.headroom_recovery) {

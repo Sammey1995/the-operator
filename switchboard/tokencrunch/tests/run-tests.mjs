@@ -17,13 +17,60 @@
 // to the v1.18 generation. tests/fix001-v2.mjs carries the v2
 // property gates (corpus, corruption, fail-closed diagnostics).
 //
+// FIX-044/049/050/051 (Dec 17, 2026, toon2 1.6.0+fix001.2): exactly
+// 22 fixture expectations regenerated from the Python encoder —
+// 03, 04, 07, 08, 09, 10, 11, 12, 16, 51, 60, 61, 63, 65, 66 (the old
+// inline/bare form provably LOST data: numeric strings, literals,
+// empties, edge spaces, quotes, escapes — now the list form or a
+// quoted string, round-tripping); 15, 53, 62, 64, 67 (old form
+// round-tripped only in memory while carrying RAW CR/control bytes
+// — 53 failed the app's written-bytes gate — now \r / \uXXXX
+// escapes); 20, 52 (one/two-row tables that reached v2 only because
+// the list lost a numeric string; the list is now lossless and the
+// tagged table is not 15% smaller, so the released list form wins —
+// large mixed tables still take v2, which is why the 66-record
+// golden corpus is byte-identical, rows-mixed-types included).
+// Fixture 35 (list of tables) keeps its bytes and now DECODES: the
+// decoder learned the nested headers the encoder always wrote.
+//
+// Fix packet (Dec 17, 2026, evening — FIX-054/059/063/066/070/073;
+// toon2 1.6.0+fix001.4 — Samuel confirmed "Ship tag-8 in the next
+// build" Dec 17, 2026 20:44 CST, and the Python fork was bumped
+// fix001.3 -> fix001.4 before any sync or build, version string and
+// prose only, so no tree claiming fix001.3 carries tag 8. This JS
+// tree is that same engine, not a relabel: toon.mjs carries the
+// FIX-063 tag-8 sparse encoder/decoder and FIX-070 speedup,
+// pipeline.mjs the FIX-054/059/066 app layer, verify.mjs the JSONL
+// admission, and the golden corpus below was regenerated from the
+// Python stack that became fix001.4 and is reproduced byte for
+// byte — tag-8 outputs included. Known JS-only verify gaps, flagged
+// in the packet notes, do not move engine bytes: verify.mjs does
+// not yet prove a BOM input or an opt-in minified-JSON output):
+// golden regenerated ONCE from the real Python stack
+// (app_engine.process_file, tiktoken, headroom — script in
+// ~/workspace/tokencrunch-fix-packet-2026-12-17/regen-golden.py;
+// pre-packet corpus kept locally), diff-reviewed
+// record by record: 58/66 schema-only (FIX-054 explicit nulls +
+// input_format/output_form/minified_verified; every old field and
+// output byte identical), 2 FIX-063 sparse (logs.json/toon
+// 18,641 -> 11,815 B, 5,815 -> 4,831 tokens; rows-nulls/toon
+// NO-GAIN -> OK, 2,361 -> 1,699 tokens, tag 8, strict round-trip),
+// 3 rows.jsonl (FIX-054 JSONL admission: NO-GAIN -> OK all modes,
+// 720 -> 226/280/226 tokens), 3 scalar-null reason wording
+// ("not JSON" -> "tokens not reduced"). Nothing larger, lossy, or
+// status-worse. Pipeline logs/rows-nulls are byte-identical because
+// Headroom is still their final form. verify.mjs learned the
+// pipeline's own JSONL admission at integration (it rejected all
+// three genuine JSONL outputs); genuine outputs 30 -> 34.
+//
 // Gates:
 //  1. SHA-256 known answers (FIPS 180-4 published vectors).
 //  2. Counter differential: the vendored gpt-tokenizer must reproduce
 //     tiktoken's token ids exactly on the 62-string adversarial corpus.
 //  3. TOON 67-fixture gate: the encoder port must reproduce Toonify's
 //     expected outputs byte for byte (bytes compared as bytes —
-//     fixture 53's raw CR is invisible to text-mode comparison).
+//     bytes are the contract, escapes included — fixture 53's CR
+//     was raw until FIX-051 and invisible to text-mode comparison).
 //  4. Golden corpus: the full pipeline must reproduce all 66
 //     app_engine records (every field, stages included) and every
 //     output file's bytes. Run twice: with the crusher stubbed by the
@@ -193,12 +240,20 @@ async function runGolden(label, makeCrush) {
   const logsInput = decoder.decode(readFileSync(join(HERE, 'golden', 'inputs', 'logs.json')));
   const logsToon = decoder.decode(readFileSync(join(HERE, 'golden', 'outputs', 'logs.json.toon.out')));
   const logsHead = decoder.decode(readFileSync(join(HERE, 'golden', 'outputs', 'logs.json.headroom.out')));
+  const jsonlInput = decoder.decode(readFileSync(join(HERE, 'golden', 'inputs', 'rows.jsonl')));
+  const jsonlToon = decoder.decode(readFileSync(join(HERE, 'golden', 'outputs', 'rows.jsonl.toon.out')));
   const tampers = [
     ['toon', logsInput, logsToon.replace(/\d+/, '99999'), 'changed TOON cell'],
     ['toon', logsInput, logsToon.slice(0, logsToon.length - 3), 'truncated TOON'],
     ['headroom', logsInput, logsHead.replace(/\d+/, '99999'), 'changed table cell'],
     ['headroom', logsInput, logsInput, 'no-gain pairing (output == input)'],
     ['toon', '{"a": 1} trailing prose, not json', logsToon, 'non-JSON input'],
+    // FIX-054 integration pins: JSONL admission in verify must not
+    // become JSONL credulity — a tampered genuine JSONL output still
+    // fails the decode proof, and a blank-line JSONL (declined by the
+    // pipeline, semantics are Samuel's pick) is declined here too.
+    ['toon', jsonlInput, jsonlToon.replace('user7', 'userX'), 'changed JSONL TOON cell'],
+    ['toon', jsonlInput.replace('\n', '\n\n'), jsonlToon, 'blank-line JSONL input'],
   ];
   let tBad = 0;
   for (const [mode, input, output, label] of tampers) {

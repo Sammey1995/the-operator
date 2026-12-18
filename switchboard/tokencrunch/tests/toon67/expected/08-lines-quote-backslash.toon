@@ -1,1 +1,3 @@
-lines: ["say \"hi\"","back\\slash"]
+lines[2]:
+  - "say \"hi\""
+  - "back\\slash"

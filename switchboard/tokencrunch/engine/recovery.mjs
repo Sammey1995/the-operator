@@ -16,7 +16,7 @@
 // quoted-ness instead of a stock CSV reader (which erases it).
 
 import {
-  JNum, parseJsonLossless, pyIntParse, pyFloatParses, strictEqual,
+  JNum, parseJsonLossless, pyIntParse, pyFloatParses, pyFloatValue, strictEqual,
 } from './pyvalue.mjs';
 
 const TABLE_HEADER_RE = /^\[(\d+)\]\{(.+)\}\n?/;
@@ -168,7 +168,10 @@ export function convertCell(raw, typeName, wasQuoted) {
   }
   if (typeName === 'float') {
     if (!pyFloatParses(raw)) throw new Error(`invalid literal for float: ${JSON.stringify(raw)}`);
-    return JNum.float(Number(raw.trim().replace(/_/g, '')));
+    // FIX-053: pyFloatValue, not Number() — Unicode digits,
+    // trailing dots and inf are Python float() grammar, and this
+    // cell must read as the Python recovery reads it.
+    return JNum.float(pyFloatValue(raw));
   }
   if (typeName === 'bool') {
     if (raw === 'true') return true;

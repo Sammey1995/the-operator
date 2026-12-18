@@ -1,1 +1,3 @@
-lines: ["a|b","c|d,e"]
+lines[2]:
+  - "a|b"
+  - "c|d,e"

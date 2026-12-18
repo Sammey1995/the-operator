@@ -474,6 +474,32 @@ class BoundReadTests(unittest.IsolatedAsyncioTestCase):
         ctrl = self._setup(nodes, baseline={"gen1": 1, "gen2": 0, "gen3": 0})
         self.assertIsNone(await ctrl.get_last_response(timeout_s=5))
 
+    async def test_short_genuine_answers_accepted(self):
+        # Dec 17, 2026 live failure: "Reply with exactly: OK" got a
+        # correct two-character "OK" in a paragraph, and the old
+        # 8-char floor refused it for the whole poll ("no response"
+        # while the answer was on the page). Short verdicts are real
+        # panel answers, so each must come back verbatim.
+        for verdict in ("OK", "Yes", "No", "42", "7"):
+            with self.subTest(verdict=verdict):
+                node = assistant_node(verdict, ordinal=4, gens=("gen1",),
+                                      prose=1, has_copy_button=True,
+                                      copy_text=verdict)
+                ctrl = self._setup([node], prompt="Reply with exactly: " + verdict)
+                self.assertEqual(await ctrl.get_last_response(timeout_s=5), verdict)
+
+    async def test_placeholder_only_rejected(self):
+        # The protection the length floor claimed, kept by shape:
+        # "Thinking…" (9 chars — it PASSED the old floor) and bare
+        # ellipsis must never be returned as an answer, even with
+        # prose markup and a copy button faked around them.
+        for placeholder in ("Thinking…", "Generating...", "…"):
+            with self.subTest(placeholder=placeholder):
+                node = assistant_node(placeholder, ordinal=4, gens=("gen1",),
+                                      prose=1, has_copy_button=True)
+                ctrl = self._setup([node])
+                self.assertIsNone(await ctrl.get_last_response(timeout_s=1))
+
     async def test_no_new_node_times_out_loudly(self):
         ctrl = self._setup([])
         self.assertIsNone(await ctrl.get_last_response(timeout_s=1))
@@ -533,7 +559,11 @@ class CensusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("WARN_MARKUP_UNKNOWN", report["warnings"])
 
     async def test_healthy_page_no_warnings(self):
-        page = self._chat_page(assistant_gens=("gen1",), user_gens=("gen1",))
+        # Healthy = the CURRENT generation per role (Dec 17, 2026):
+        # user gen2 (the bubble) + assistant gen1 (the dil body). This
+        # test used user gen1 until the live false alarm showed the
+        # census had the user side backwards.
+        page = self._chat_page(assistant_gens=("gen1",), user_gens=("gen2",))
         ctrl = make_controller(page)
         report = await ctrl.markup_census(force=True)
         self.assertEqual(report["warnings"], [])
@@ -571,6 +601,126 @@ class CensusTests(unittest.IsolatedAsyncioTestCase):
         }
         codes = await ctrl._canary_checks(canary)
         self.assertEqual(codes, [])
+
+
+class PresentedNodeTests(unittest.IsolatedAsyncioTestCase):
+    """Dec 17, 2026 live failure, as synthetic fixtures (no personal
+    data): the current UI keeps a hidden paragen transition copy of
+    the newest answer, so raw counts read one answer as two and the
+    exactly-one binding refused a correct "OK" already on the page."""
+
+    def _setup(self, new_nodes, prompt="Reply with exactly: OK"):
+        # Reuse BoundReadTests' page shape: one earlier exchange
+        # (baseline 1/1/0), then our verified prompt as turn index 1.
+        return BoundReadTests("test_happy_path_returns_bound_answer")._setup(
+                                     new_nodes, prompt=prompt)
+
+    async def test_hidden_transition_copy_does_not_break_the_read(self):
+        presented = assistant_node("OK", ordinal=4, gens=("gen1", "gen2"),
+                                   prose=1, has_copy_button=True, copy_text="OK")
+        hidden = assistant_node("OK", ordinal=5, gens=("gen1", "gen2"),
+                                prose=1, visible=False)
+        ctrl = self._setup([presented, hidden])
+        self.assertEqual(await ctrl._assistant_generation_counts(),
+                         {"gen1": 2, "gen2": 2, "gen3": 0})
+        self.assertEqual(await ctrl.get_last_response(timeout_s=5), "OK")
+
+    async def test_hidden_copy_alone_is_never_an_answer(self):
+        # Filtering must not invent an answer: if only the hidden
+        # copy exists there is no presented node, so no response.
+        ctrl = self._setup([assistant_node("OK", ordinal=4, gens=("gen1",),
+                                           prose=1, visible=False)])
+        self.assertIsNone(await ctrl.get_last_response(timeout_s=1))
+
+    async def test_transient_ambiguity_resolves_before_deadline(self):
+        # Both copies presented for a moment (the visibility swap),
+        # then the copy hides: the poll must wait it out, while a
+        # PERSISTENT pair still fails (test_two_new_nodes_fail).
+        presented = assistant_node("OK", ordinal=4, gens=("gen1",), prose=1,
+                                   has_copy_button=True, copy_text="OK")
+        copy = assistant_node("OK", ordinal=5, gens=("gen1",), prose=1)
+        ctrl = self._setup([presented, copy])
+
+        async def hide_soon():
+            await asyncio.sleep(0.7)
+            copy.visible = False
+        task = asyncio.create_task(hide_soon())
+        try:
+            self.assertEqual(await ctrl.get_last_response(timeout_s=8), "OK")
+        finally:
+            await task
+
+    async def test_current_generations_and_virtualized_turn_are_healthy(self):
+        counts = {"user": {"gen1": 0, "gen2": 2},
+                  "assistant": {"gen1": 2, "gen2": 2, "gen3": 0},
+                  "structural": 2, "composer": 1,
+                  "active_user_generation": "gen2",
+                  "active_assistant_generation": "gen1"}
+        self.assertEqual(
+            ChatGPTBrowserController._census_warnings(counts, fixture_page=False), [])
+        self.assertIn("[data-virtualized-turn]", bc.STRUCTURAL_TURN_SELECTORS)
+
+    async def test_fallback_only_when_current_generation_absent(self):
+        base = {"user": {"gen1": 1, "gen2": 0},
+                "assistant": {"gen1": 1, "gen2": 1, "gen3": 0},
+                "structural": 1, "composer": 1,
+                "active_user_generation": "gen1",
+                "active_assistant_generation": "gen1"}
+        self.assertIn("WARN_MARKUP_FALLBACK",
+                      ChatGPTBrowserController._census_warnings(base, fixture_page=False))
+
+    async def test_canary_fixture_survives_an_appended_exchange(self):
+        page = FakePage(url=CONV_URL)
+        page.add(user_turn(bc.CANARY_PROMPT, ordinal=1))
+        page.add(assistant_node(ANSWER, ordinal=2, gens=("gen1",), prose=2))
+        page.add(user_turn("Reply with exactly: OK", ordinal=3))
+        page.add(assistant_node("OK", ordinal=4, gens=("gen1",), prose=1))
+        page.add(assistant_node("OK", ordinal=5, gens=("gen1",), prose=1,
+                                visible=False))
+        ctrl = make_controller(page)
+        canary = {"prompt_hash": ctrl._text_hash(bc.CANARY_PROMPT),
+                  "response_hash": ctrl._text_hash(ANSWER),
+                  "markers": [], "paragraphs": 0}
+        self.assertEqual(await ctrl._canary_checks(canary), [])
+
+    async def test_send_on_canary_thread_starts_fresh_chat_first(self):
+        page = FakePage(url=CONV_URL)
+        ctrl = make_controller(page)
+        ctrl._load_census_state = lambda: {"canary": {
+            "conversation_id": ctrl._conversation_id_from_url(CONV_URL)}}
+        calls = []
+
+        async def fake_new_chat():
+            calls.append(True)
+            raise RuntimeError("sentinel: fresh chat requested")
+        ctrl.new_chat = fake_new_chat
+        with self.assertRaisesRegex(RuntimeError, "sentinel"):
+            await ctrl.send_message("hello")
+        self.assertEqual(calls, [True])
+
+    async def test_census_restores_the_previous_page(self):
+        page = FakePage(url=CONV_URL_2)
+        page.add(FakeElement(selectors={COMPOSER}, ordinal=0))
+        page.add(user_turn(bc.CANARY_PROMPT, ordinal=1, gens=("gen2",)))
+        page.add(assistant_node(ANSWER, ordinal=2, gens=("gen1",), prose=2))
+        ctrl = make_controller(page)
+        state = {"canary": {"url": CONV_URL,
+                            "conversation_id": ctrl._conversation_id_from_url(CONV_URL),
+                            "prompt_hash": ctrl._text_hash(bc.CANARY_PROMPT),
+                            "response_hash": ctrl._text_hash(ANSWER),
+                            "markers": [], "paragraphs": 0}}
+        ctrl._load_census_state = lambda: state
+        ctrl._save_census_state = lambda s: None
+        report = await ctrl.markup_census(force=True)
+        self.assertTrue(report["canary"])
+        self.assertEqual(page.url, CONV_URL_2)
+
+    async def test_composer_model_picker_label_is_reported(self):
+        page = FakePage(url=CONV_URL)
+        page.add(FakeElement(selectors={"[data-composer-model-picker] button"},
+                             text="Think", ordinal=1))
+        ctrl = make_controller(page)
+        self.assertEqual(await ctrl.get_current_model(), "Think")
 
 
 class AcceptanceTextTests(unittest.TestCase):

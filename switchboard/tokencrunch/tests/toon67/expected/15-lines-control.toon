@@ -1,1 +1,5 @@
-lines: [ab,bell,formfeed,backspace]
+lines[4]:
+  - "a\u0001b"
+  - "bell\u0007"
+  - "form\u000cfeed"
+  - "back\u0008space"
